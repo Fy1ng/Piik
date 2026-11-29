@@ -60,8 +60,8 @@ export class SfuPublisher {
   private audioSender: RTCRtpSender | null = null;
   private profile: QualityProfile | null = null;
   private codec: BrowserVideoCodec = "vp8";
-  private layerCount = 2;
-  private activeCount = 2;
+  private layerCount = 1;
+  private activeCount = 1;
   private paused = false;
   private closed = false;
   private readonly ownedTracks = new Set<MediaStreamTrack>();
@@ -168,11 +168,7 @@ export class SfuPublisher {
         this.sourceVideo = sourceVideo;
         this.audio = this.ownTrack(stream.getAudioTracks()[0]?.clone() ?? null);
         this.setPaused(this.paused);
-        const dimensions = senderCaptureTrack(video).getSettings();
-        this.layerCount =
-          Math.max(dimensions.width ?? 0, dimensions.height ?? 0) >= 480
-            ? 2
-            : 1;
+        this.layerCount = 1;
         const videoTransceiver = peer.pc.addTransceiver(video, {
           direction: "sendonly",
           streams: [stream],

@@ -39,6 +39,46 @@ func (*outputListener) OnCodecNegotiated(webrtc.RTPCodecCapability) {}
 func (*outputListener) OnDownTrackClose(bool)                       {}
 func (*outputListener) OnStreamStarted(time.Duration)               {}
 
+func TestTransportPacesSingleRawLayerAtSourceBitrate(t *testing.T) {
+	format := LayerFormat{Width: 1920, Height: 1080, Bitrate: 3_000_000}
+	codec := webrtc.RTPCodecParameters{RTPCodecCapability: webrtc.RTPCodecCapability{
+		MimeType: webrtc.MimeTypeVP8, ClockRate: 90_000,
+	}, PayloadType: 96}
+	source, err := NewSource(SourceOptions{ID: "raw", StreamID: "raw", Codec: codec, Formats: []LayerFormat{format}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	transport, err := NewTransport(TransportOptions{Source: source, ConnectionID: "child", InitialBitrate: 1_000_000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer transport.Close()
+
+	check := func(target, paced int64) {
+		t.Helper()
+		transport.mu.Lock()
+		transport.target.Store(target)
+		transport.refreshBudgetLocked()
+		transport.mu.Unlock()
+		if got := transport.pacer.bitrate.Load(); got != paced {
+			t.Fatalf("target %d: pacer bitrate = %d, want %d", target, got, paced)
+		}
+		if got := transport.Output.State().VideoBudget; got != target {
+			t.Fatalf("pacer floor changed the connection budget: got %d, want %d", got, target)
+		}
+	}
+	check(1_000_000, 3_000_000)
+	format.Bitrate = 5_000_000
+	if err := source.UpdateFormats([]LayerFormat{format}); err != nil {
+		t.Fatal(err)
+	}
+	check(1_000_000, 5_000_000)
+	check(6_000_000, 6_000_000)
+	source.SetLowestLayerRateControlled(true)
+	check(1_000_000, 1_000_000)
+}
+
 func TestOutputUsesLibraryAllocationAndExactLifetime(t *testing.T) {
 	codec := webrtc.RTPCodecParameters{RTPCodecCapability: webrtc.RTPCodecCapability{
 		MimeType: webrtc.MimeTypeVP8, ClockRate: 90_000,
@@ -276,10 +316,19 @@ func TestOutputUsesLibraryAllocationAndExactLifetime(t *testing.T) {
 		t.Fatalf("stable allocation ignored a changed subscription limit: %+v", state)
 	}
 	receiver.rates[0][0] = 100_000
+	sibling.SetBudget(60_000)
+	if state := sibling.State(); state.Paused || state.Target != 0 {
+		t.Fatalf("budget reduced below the only allowed layer paused forwarding: %+v", state)
+	}
+	sibling.SetBudget(1_000_000)
 	// A stopped upper output has no actual bitrate. Admission may prepare it,
 	// but the library must not select it until it is genuinely available again.
 	receiver.rates = sfu.Bitrates{{100_000}}
 	receiver.available = []int32{0}
+	output.SetBudget(60_000)
+	if state := output.State(); state.Paused || state.Target != 0 {
+		t.Fatalf("budget reduced below the only available layer paused forwarding: %+v", state)
+	}
 	output.SetBudget(1_000_000)
 	if state := output.State(); state.Prepare != 2 || state.Target != 0 {
 		t.Fatalf("stopped output preparation changed real availability: %+v", state)

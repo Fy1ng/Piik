@@ -289,7 +289,7 @@ describe("embedded SFU browser transport", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
-  it.each([100_000, 200_000, 50_000_000])("keeps every simulcast output within the %i bps source ceiling", async (maxBitrate) => {
+  it.each([100_000, 200_000, 50_000_000])("publishes a single original-quality encoding at %i bps", async (maxBitrate) => {
     const send = vi.fn(() => true);
     const host = new SfuPublisher({ send, onDisconnected: vi.fn() });
     cleanups.push(() => host.disconnect());
@@ -297,16 +297,14 @@ describe("embedded SFU browser transport", () => {
     expect(await host.activate(stream(new FakeTrack("video")),
       { ...QUALITY_PROFILES["1080p30"], maxBitrate, maxFramerate: 5 }, "h264")).toBe(true);
     const encodings = FakePc.instances[0]!.transceivers[0]!.sender.getParameters().encodings;
-    expect(encodings).toHaveLength(2);
-    expect(encodings[1]!.maxBitrate).toBe(maxBitrate);
-    for (const encoding of encodings) {
-      expect(encoding.maxBitrate).toBeGreaterThan(0);
-      expect(encoding.maxBitrate).toBeLessThanOrEqual(maxBitrate);
-      expect(encoding.maxFramerate).toBe(5);
-    }
+    expect(encodings).toEqual([expect.objectContaining({
+      scaleResolutionDownBy: 1,
+      maxBitrate,
+      maxFramerate: 5,
+    })]);
   });
 
-  it("uses capture dimensions for simulcast before a generated sender has its first frame", async () => {
+  it("uses capture dimensions before a generated sender has its first frame", async () => {
     class Generator extends FakeTrack {
       writable = new WritableStream<VideoFrame>();
       constructor() { super("video"); this.getSettings.mockReturnValue({} as never); }
@@ -324,9 +322,9 @@ describe("embedded SFU browser transport", () => {
     expect(await host.activate(stream(video), QUALITY_PROFILES["1080p30"], "h264")).toBe(true);
     const sender = FakePc.instances[0]!.transceivers[0]!.sender;
     expect(sender.track!.getSettings()).toEqual({});
-    expect(sender.parameters.encodings.map(e => e.scaleResolutionDownBy)).toEqual([2, 1]);
+    expect(sender.parameters.encodings.map(e => e.scaleResolutionDownBy)).toEqual([1]);
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ media: expect.objectContaining({ layers: [
-      expect.objectContaining({ width: 960, height: 540 }), expect.objectContaining({ width: 1920, height: 1080 }),
+      expect.objectContaining({ width: 1920, height: 1080 }),
     ] }) }));
     frames.error(new Error("display frame input failed"));
     for (let i = 0; i < 30; i++) await Promise.resolve();
@@ -378,7 +376,7 @@ describe("embedded SFU browser transport", () => {
     expect(video.clones[0]!.readyState).toBe("live");
   });
 
-  it("publishes one bounded simulcast PC, offers before ICE and admits only the selected codec", async () => {
+  it("publishes one original-quality layer, offers before ICE and admits only the selected codec", async () => {
     const { publisher: host, pc, send, video } = await publisher();
     expect(pc.configuration).toEqual({ iceServers: [] });
     expect(pc.transceivers).toHaveLength(2);
@@ -388,8 +386,7 @@ describe("embedded SFU browser transport", () => {
     expect(offer.media).toEqual({
       codec: "h264",
       layers: [
-        { rid: "q", width: 960, height: 540, bitrate: 1_250_000 },
-        { rid: "h", width: 1920, height: 1080, bitrate: 5_000_000 },
+        { rid: "q", width: 1920, height: 1080, bitrate: 5_000_000 },
       ],
       audio: true,
       audioBitrate: 128_000,
@@ -441,11 +438,6 @@ describe("embedded SFU browser transport", () => {
     expect(pc.transceivers[0]!.sender.parameters.encodings).toEqual([
       expect.objectContaining({
         rid: "q",
-        maxBitrate: 750_000,
-        scaleResolutionDownBy: 3,
-      }),
-      expect.objectContaining({
-        rid: "h",
         maxBitrate: 3_000_000,
         scaleResolutionDownBy: 1.5,
       }),
@@ -593,7 +585,7 @@ describe("embedded SFU browser transport", () => {
     // The user's 720p30 change must survive the queued startup recovery; a
     // stats-time snapshot must not re-apply the previous 1080p30 profile.
     expect(sender.parameters.degradationPreference).toBe("balanced");
-    expect(sender.parameters.encodings[1]).toMatchObject({
+    expect(sender.parameters.encodings[0]).toMatchObject({
       maxBitrate: 3_000_000,
     });
   });
@@ -914,20 +906,20 @@ describe("embedded SFU browser transport", () => {
     expect(replacement.clones[0]!.stop).toHaveBeenCalledOnce();
   });
 
-  it("uses the fenced SFU demand prefix without live profiles reactivating upper layers", async () => {
+  it("preserves the single-layer SFU demand through profile changes and retired signals", async () => {
     const { publisher: host, pc } = await publisher();
     await host.acceptSignal(signal({ kind: "layers", activeCount: 1 }));
     expect(
       pc.transceivers[0]!.sender.parameters.encodings.map(
         (encoding) => encoding.active,
       ),
-    ).toEqual([true, false]);
+    ).toEqual([true]);
     await host.updateProfile(QUALITY_PROFILES["720p30"]);
     expect(
       pc.transceivers[0]!.sender.parameters.encodings.map(
         (encoding) => encoding.active,
       ),
-    ).toEqual([true, false]);
+    ).toEqual([true]);
     await host.acceptSignal(
       signal({
         kind: "layers",
@@ -939,19 +931,19 @@ describe("embedded SFU browser transport", () => {
       pc.transceivers[0]!.sender.parameters.encodings.map(
         (encoding) => encoding.active,
       ),
-    ).toEqual([true, false]);
+    ).toEqual([true]);
     await host.acceptSignal(signal({ kind: "layers", activeCount: 0 }));
     expect(
       pc.transceivers[0]!.sender.parameters.encodings.map(
         (encoding) => encoding.active,
       ),
-    ).toEqual([false, false]);
-    await host.acceptSignal(signal({ kind: "layers", activeCount: 2 }));
+    ).toEqual([false]);
+    await host.acceptSignal(signal({ kind: "layers", activeCount: 1 }));
     expect(
       pc.transceivers[0]!.sender.parameters.encodings.map(
         (encoding) => encoding.active,
       ),
-    ).toEqual([true, true]);
+    ).toEqual([true]);
     expect(FakePc.instances).toHaveLength(1);
   });
 

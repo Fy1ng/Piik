@@ -131,7 +131,9 @@ func (output *Output) reconcileLocked(budgetReduced bool) {
 		}
 	}
 	controlled, ok := output.Receiver().(interface{ RateControlled(int32) bool })
-	keepLowest := ok && controlled.RateControlled(0) && slices.Contains(available, int32(0))
+	singleLayer := len(available) == 1 && available[0] == 0 ||
+		maximum.Spatial == 0 && slices.Contains(available, int32(0))
+	keepLowest := singleLayer || (ok && controlled.RateControlled(0) && slices.Contains(available, int32(0)))
 	for spatial := int32(0); spatial <= maximum.Spatial; spatial++ {
 		for temporal := int32(0); temporal <= maximum.Temporal; temporal++ {
 			layer := buffer.VideoLayer{Spatial: spatial, Temporal: temporal}
@@ -143,8 +145,8 @@ func (output *Output) reconcileLocked(budgetReduced bool) {
 			remaining -= used
 		}
 	}
-	// Only a live local encoder can follow this child's budget below the current
-	// lowest-layer measurement; raw forwarding retains the library pause policy.
+	// Keep the only available layer running. For multiple usable layers, a local
+	// encoder can follow the budget below the current lowest-layer measurement.
 	output.allocation = output.ProvisionalAllocateCommit()
 	output.hasAllocation = true
 }

@@ -298,11 +298,26 @@ func (transport *Transport) Egress() EgressStats {
 	return transport.pacer.stats()
 }
 
-func (transport *Transport) refreshBudgetLocked() {
-	if transport.probe.Id == ccutils.ProbeClusterIdInvalid || transport.probe.Result.EndTime != 0 {
-		transport.pacer.SetBitrate(int(transport.target.Load()))
+func (transport *Transport) singleLayerRawFloor() int64 {
+	source := transport.source
+	layers := source.currentTrackInfo.Load().Layers
+	if len(layers) != 1 || source.RateControlled(0) {
+		return 0
 	}
-	transport.Output.SetBudget(transport.target.Load())
+	_, rates := source.GetLayeredBitrate()
+	floor := int64(layers[0].Bitrate)
+	for _, measured := range rates[0] {
+		floor = max(floor, measured)
+	}
+	return floor
+}
+
+func (transport *Transport) refreshBudgetLocked() {
+	target := transport.target.Load()
+	if transport.probe.Id == ccutils.ProbeClusterIdInvalid || transport.probe.Result.EndTime != 0 {
+		transport.pacer.SetBitrate(int(max(target, transport.singleLayerRawFloor())))
+	}
+	transport.Output.SetBudget(target)
 }
 
 func (transport *Transport) Close() error {

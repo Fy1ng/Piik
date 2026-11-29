@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { readRoomPreferences, saveRoomPreferences } from "../src/client/lib/room-preferences";
+import { applyMicrophoneProcessingMode, readRoomPreferences, resolveMicrophoneProcessingMode, saveRoomPreferences } from "../src/client/lib/room-preferences";
 import { RoomInteractionSession } from "../src/client/lib/room-interactions";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -92,4 +92,21 @@ it("keeps room tools working when Browser storage is unavailable", () => {
   session.setOverlayAppearance({ scale: 1.2, opacity: .5 });
   expect(session.getSnapshot()).toMatchObject({ overlayEnabled: true, overlayAppearance: { scale: 1.2, opacity: .5 } });
   session.close();
+});
+
+it("normalizes microphone model preferences and preserves the legacy rollback boolean", () => {
+  const values = storage();
+  const key = "piik:room-preferences:v1";
+  values.set(key, JSON.stringify({ pictureFit: "cover", voiceInput: { volume: 1.2, deviceId: "headset", voiceProcessing: false, noiseModel: "retired" } }));
+  let input = readRoomPreferences().voiceInput;
+  expect(resolveMicrophoneProcessingMode(input)).toBe("off");
+  for (const mode of ["scicom-c22-int8", "scicom-c10m-int8", "browser", "off"] as const) {
+    saveRoomPreferences({ voiceInput: applyMicrophoneProcessingMode(input, mode) });
+    const saved = JSON.parse(values.get(key)!);
+    expect(saved.pictureFit).toBe("cover");
+    expect(saved.voiceInput).toMatchObject({ volume: 1.2, deviceId: "headset", voiceProcessing: mode !== "off" });
+    input = readRoomPreferences().voiceInput;
+    expect(resolveMicrophoneProcessingMode(input)).toBe(mode);
+    if (mode === "browser" || mode === "off") expect(saved.voiceInput).not.toHaveProperty("noiseModel");
+  }
 });

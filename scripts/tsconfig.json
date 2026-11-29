@@ -1,6 +1,6 @@
 {
   "compilerOptions": {
-    "tsBuildInfoFile": "../node_modules/.cache/tsconfig.tools.tsbuildinfo",
+    "tsBuildInfoFile": "../build/ts-cache/tsconfig.tools.tsbuildinfo",
     "target": "ES2023",
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "module": "ESNext",

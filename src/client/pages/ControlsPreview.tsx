@@ -1,3 +1,4 @@
+import { applyMicrophoneProcessingMode, resolveMicrophoneProcessingMode, type RoomPreferences } from "../lib/room-preferences";
 import { useLayoutEffect, useRef, useState } from "react";
 import type { VideoFit, VideoRotation } from "../media/video-geometry";
 import { BackButton, Btn, Chip, FieldCap, NameTag, Pill, SegmentedChoice, SwitchItem } from "../components/living/primitives";
@@ -60,7 +61,7 @@ export function ControlsPreview() {
   const [sound, setSound] = useState(true);
   const [operationNotice, setOperationNotice] = useState(true);
   const [commentary, setCommentary] = useState(false);
-  const [commentaryInput, setCommentaryInput] = useState({ deviceId: "", volume: 1, voiceProcessing: true });
+  const [commentaryInput, setCommentaryInput] = useState<RoomPreferences["voiceInput"]>({ deviceId: "", volume: 1, voiceProcessing: true });
   const [excludedAudio, setExcludedAudio] = useState<NativeCaptureTarget | undefined>(SOURCES.sources[2]);
   const relayPreview = new URLSearchParams(location.search).get("settings") === "relay";
   const [sharingSettings, setSharingSettings] = useState(relayPreview);
@@ -205,7 +206,8 @@ export function ControlsPreview() {
             {...commentaryInput} loadDevices={async () => [{ id: "headset", label: "USB Headset" }, { id: "desk", label: "Desk Microphone" }]}
             onVolume={volume => setCommentaryInput(current => ({ ...current, volume }))}
             onDevice={deviceId => setCommentaryInput(current => ({ ...current, deviceId }))}
-            onVoiceProcessing={voiceProcessing => setCommentaryInput(current => ({ ...current, voiceProcessing }))} />
+            processingMode={resolveMicrophoneProcessingMode(commentaryInput)} preview
+            onProcessingMode={mode => setCommentaryInput(current => applyMicrophoneProcessingMode(current, mode))} />
           <AudioBitrateControl value={quality.maxAudioBitrate ?? QUALITY_PROFILES["1080p30"].maxAudioBitrate} max={MAX_AUDIO_SEND_BITRATE}
             disabled={false} onChange={maxAudioBitrate => setQuality(current => ({ ...current, maxAudioBitrate }))} />
           </>}

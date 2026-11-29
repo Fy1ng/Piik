@@ -1944,6 +1944,13 @@ details[open] > summary > .lr-sharing-chevron { transform: rotate(180deg); }
 .lr-capture-device select:focus-visible { outline: 2px solid var(--action); outline-offset: 2px; }
 .lr-capture-device select:disabled { opacity: .55; cursor: default; }
 .lr-capture-device small, .lr-audio-settings > small { color: var(--muted); font-size: 11px; line-height: 1.5; }
+
+.lr-microphone-denoiser-status,
+.lr-microphone-denoiser-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.lr-microphone-processing small { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; overflow-wrap: anywhere; }
+.lr-microphone-denoiser-actions .lr-btn,
+.lr-microphone-denoiser-status .lr-btn { min-width: 0; max-width: 100%; white-space: normal; }
+
 .lr-source-picker-body > .lr-capture-device { margin-bottom: 10px; }
 @container host-controls (max-width: 920px) {
   .lr-host-share-controls { gap: 4px; }

@@ -4,7 +4,8 @@ import { debugError } from "../lib/debug";
 import { BrowserVoiceEndpoint } from "./browser-endpoint";
 import { MicrophoneInput } from "../media/microphone-input";
 import { browserCaptureDevices } from "../media/capture-devices";
-import { readRoomPreferences, saveRoomPreferences, type RoomPreferences } from "../lib/room-preferences";
+import { applyMicrophoneProcessingMode, readRoomPreferences, resolveMicrophoneProcessingMode, saveRoomPreferences, type RoomPreferences } from "../lib/room-preferences";
+import type { MicrophoneProcessingMode } from "../media/voice-isolator/types";
 
 export type RoomVoiceError = "microphoneUnavailable" | "microphoneDenied" | "microphoneMissing" | "microphoneFailed" | "transport" | "rejected" | "closed";
 export interface RoomVoiceSnapshot {
@@ -50,6 +51,7 @@ export class RoomVoiceSession {
   getSnapshot = (): RoomVoiceSnapshot => this.state;
   subscribe = (listener: () => void): (() => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
   get microphone(): boolean { return this.endpoint.microphone; }
+  get microphoneInput(): MicrophoneInput | null { return this.endpoint.input; }
   activity = (localOnly = false): Promise<ReadonlyMap<string, number>> => this.endpoint.levels(localOnly);
   microphones = () => browserCaptureDevices("audioinput");
   private update(patch: Partial<RoomVoiceSnapshot>): void {
@@ -151,9 +153,25 @@ export class RoomVoiceSession {
   }
   setPeerVolume(peerId: string, volume: number): void { this.endpoint.setPeerVolume(peerId, volume); this.refresh(); }
   async configureInput(patch: Partial<Pick<RoomPreferences["voiceInput"], "deviceId" | "voiceProcessing">>): Promise<void> {
-    const settings = { ...this.state.input, ...patch };
+    const { deviceId, voiceProcessing } = patch;
+    const mode = voiceProcessing === undefined ? undefined : voiceProcessing ? "browser" : "off";
+    if (deviceId === undefined || deviceId === this.state.input.deviceId) {
+      if (mode) this.setProcessingMode(mode);
+      return;
+    }
+    const next = { ...this.state.input, deviceId };
+    const settings = mode ? applyMicrophoneProcessingMode(next, mode) : next;
     if (this.microphone) await this.startMicrophone(settings);
     else this.rememberInput(settings);
+  }
+  setProcessingMode(mode: MicrophoneProcessingMode): void {
+    const settings = applyMicrophoneProcessingMode(this.state.input, mode);
+    if (this.capture) {
+      this.capture.settings = applyMicrophoneProcessingMode(this.capture.settings, mode);
+      this.capture.input?.setProcessingMode(mode);
+    }
+    this.endpoint.input?.setProcessingMode(mode);
+    this.rememberInput(settings);
   }
   async startMicrophone(settings = this.state.input): Promise<void> {
     const me = this.state.room?.members.find(member => member.peerId === this.state.peerId);
@@ -170,14 +188,16 @@ export class RoomVoiceSession {
       const context = request.context = new AudioContext();
       const resumed = context.resume().then(() => true, () => false);
       // Device permission must never block the serialized SDP/authority queue.
-      stream = await navigator.mediaDevices.getUserMedia({ audio: { ...audioInputConstraints(settings.voiceProcessing),
+      const mode = resolveMicrophoneProcessingMode(settings);
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { ...audioInputConstraints(mode !== "off"),
         channelCount: 1, ...(settings.deviceId ? { deviceId: { exact: settings.deviceId } } : {}) }, video: false });
       if (this.capture !== request) return;
       const track = stream.getAudioTracks()[0];
       if (!track || track.readyState !== "live") throw new DOMException("No live microphone", "NotFoundError");
       const input = request.input = new MicrophoneInput(stream, context, request.settings.volume, () => {
         if (this.endpoint.input === input || this.capture === request) this.stopMicrophone();
-      });
+      }, { mode, mono: true });
+      input.setProcessingMode(resolveMicrophoneProcessingMode(request.settings));
       request.context = undefined;
       if (!await resumed) throw new Error("Microphone audio context could not start");
       if (this.capture !== request) return;

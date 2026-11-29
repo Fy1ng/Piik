@@ -1,3 +1,8 @@
+import { microphoneInputConstraints } from "./audio-capture";
+import { VoiceIsolatorController } from "./voice-isolator/controller";
+import { IDLE_DENOISER, isVoiceIsolatorModel, type MicrophoneProcessingMode, type VoiceIsolatorSnapshot } from "./voice-isolator/types";
+import { loadVoiceprint, recordVoiceprintFromStream, subscribeVoiceprint, type RecordingOptions, type Voiceprint } from "./voice-isolator/voiceprint-store";
+
 // A single microphone capture owns its device, gain and output. Transports
 // borrow the output track; replacing a device never changes room authority.
 export class MicrophoneInput {
@@ -5,20 +10,145 @@ export class MicrophoneInput {
   private readonly gain: GainNode;
   private readonly analyser: AnalyserNode;
   private readonly samples = new Float32Array(256);
+  private readonly source: MediaStreamAudioSourceNode;
+  private readonly track: MediaStreamTrack;
+  private readonly mono: boolean;
+  private readonly listeners = new Set<() => void>();
+  private snapshot = IDLE_DENOISER;
+  private controller?: VoiceIsolatorController;
+  private unwatch?: () => void;
+  private recording?: AbortController;
+  private mode?: MicrophoneProcessingMode;
+  private appliedMode?: MicrophoneProcessingMode;
+  private generation = 0;
+  private serial = Promise.resolve();
   private closed = false;
 
   constructor(private readonly captured: MediaStream, private readonly context: AudioContext,
-    volume: number, ended: () => void) {
+    volume: number, ended: () => void, options?: { mode: MicrophoneProcessingMode; mono?: boolean }) {
     this.gain = this.context.createGain();
     this.gain.gain.value = volume;
     this.analyser = this.context.createAnalyser();
     this.analyser.fftSize = this.samples.length;
-    const source = this.context.createMediaStreamSource(captured);
+    this.source = this.context.createMediaStreamSource(captured);
     const destination = this.context.createMediaStreamDestination();
-    source.connect(this.gain); this.gain.connect(destination); this.gain.connect(this.analyser);
+    this.source.connect(this.gain); this.gain.connect(destination); this.gain.connect(this.analyser);
     this.stream = destination.stream;
     this.stream.getAudioTracks()[0]!.contentHint = "speech";
-    captured.getAudioTracks()[0]!.onended = ended;
+    this.track = captured.getAudioTracks()[0]!;
+    this.track.onended = ended;
+    this.mono = options?.mono ?? false;
+    if (options) {
+      this.appliedMode = isVoiceIsolatorModel(options.mode) ? "browser" : options.mode;
+      this.setProcessingMode(options.mode);
+    }
+  }
+
+  getDenoiserSnapshot = (): VoiceIsolatorSnapshot => this.snapshot;
+  subscribeDenoiser = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  };
+
+  private report(snapshot: VoiceIsolatorSnapshot): void {
+    this.snapshot = snapshot;
+    this.listeners.forEach(listener => listener());
+  }
+
+  private async applyConstraints(mode: MicrophoneProcessingMode): Promise<void> {
+    if (this.closed || this.appliedMode === mode) return;
+    const constraints = microphoneInputConstraints(mode);
+    await this.track.applyConstraints({ ...constraints, ...(this.mono ? { channelCount: 1 } : {}) });
+    this.appliedMode = mode;
+  }
+
+  private enqueue(work: () => Promise<void>): Promise<void> {
+    const task = this.serial.then(work);
+    this.serial = task.catch(() => {});
+    return task;
+  }
+
+  private detach(): void {
+    const controller = this.controller;
+    this.controller = undefined;
+    if (controller?.node) {
+      this.source.disconnect(controller.node);
+      this.source.connect(this.gain);
+    }
+    controller?.dispose();
+  }
+
+  setProcessingMode(mode: MicrophoneProcessingMode): void {
+    if (this.closed || (mode === this.mode && this.snapshot.phase !== "fallback")) return;
+    this.mode = mode;
+    const generation = ++this.generation;
+    this.recording?.abort();
+    this.detach();
+    this.unwatch?.();
+    this.unwatch = undefined;
+    const current = () => !this.closed && generation === this.generation;
+    if (!isVoiceIsolatorModel(mode)) {
+      this.report(IDLE_DENOISER);
+      void this.enqueue(async () => { if (current()) await this.applyConstraints(mode); }).catch(() => {});
+      return;
+    }
+    this.report({ phase: "downloading", progress: 0, modelId: mode });
+    const fallback = (snapshot: VoiceIsolatorSnapshot) => {
+      if (!current()) return;
+      this.detach();
+      this.report(snapshot);
+      void this.enqueue(async () => { if (current()) await this.applyConstraints("browser"); }).catch(() => {});
+    };
+    void this.enqueue(async () => { if (current()) await this.applyConstraints("browser"); }).catch(() => {});
+    void loadVoiceprint().then(voiceprint => {
+      if (!current()) return;
+      const controller = this.controller = new VoiceIsolatorController(this.context, mode, voiceprint?.pcm16 ?? null, snapshot => {
+        if (!current() || this.controller !== controller) return;
+        if (snapshot.phase === "fallback") { fallback(snapshot); return; }
+        const ready = snapshot.phase === "enrolling" || snapshot.phase === "locked-auto" || snapshot.phase === "locked-manual";
+        if (!ready || controller.node) { this.report(snapshot); return; }
+        void this.enqueue(async () => {
+          if (!current() || this.controller !== controller) return;
+          await this.applyConstraints(mode);
+          if (!current() || this.controller !== controller) return;
+          if (!controller.node) {
+            controller.connect(this.source, this.gain);
+            if (controller.node) this.source.disconnect(this.gain);
+          }
+          this.report(snapshot);
+        }).catch(() => fallback({ phase: "fallback", reason: "load-failed", modelId: mode, threads: snapshot.threads }));
+      });
+      this.unwatch = subscribeVoiceprint(sample => this.applyVoiceprint(sample?.pcm16 ?? null));
+    });
+  }
+
+  resetEnrollment(): void { this.applyVoiceprint(null); }
+  applyVoiceprint(pcm16: Int16Array | null): void { this.controller?.applyVoiceprint(pcm16); }
+
+  async captureRawSample(options: RecordingOptions = {}): Promise<Voiceprint> {
+    this.recording?.abort();
+    const request = this.recording = new AbortController();
+    const signal = request.signal;
+    const caller = options.signal;
+    const abort = () => request.abort(caller?.reason);
+    if (caller?.aborted) abort();
+    else caller?.addEventListener("abort", abort, { once: true });
+    const previous = this.appliedMode;
+    try {
+      await this.enqueue(async () => {
+        signal.throwIfAborted();
+        await this.applyConstraints("scicom-c22-int8");
+      });
+      return await recordVoiceprintFromStream(this.captured, this.context, { ...options, signal });
+    } finally {
+      caller?.removeEventListener("abort", abort);
+      if (this.recording === request) {
+        this.recording = undefined;
+        const mode = this.mode;
+        const restore = isVoiceIsolatorModel(mode) ? (this.controller?.node ? mode : "browser") : mode ?? previous;
+        if (restore) await this.enqueue(() => this.applyConstraints(restore)).catch(() => {});
+      }
+    }
   }
 
   volume(value: number): void { this.gain.gain.setTargetAtTime(value, this.context.currentTime, .01); }
@@ -30,6 +160,10 @@ export class MicrophoneInput {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.recording?.abort();
+    this.unwatch?.();
+    this.controller?.dispose();
+    this.listeners.clear();
     this.captured.getTracks().forEach(track => { track.onended = null; track.stop(); });
     this.stream.getTracks().forEach(track => track.stop());
     void this.context.close().catch(() => {});

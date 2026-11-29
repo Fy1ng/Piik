@@ -1,3 +1,4 @@
+import { useRoomVoicePreview } from "./RoomVoicePreview";
 import { useMemo, useState } from "react";
 import type { RoomVoiceSnapshot, RoomVoiceSession } from "../room-voice/session";
 import { voiceConnectionDetails } from "../room-voice/VoiceConnectionDetails";
@@ -81,6 +82,7 @@ export function PeoplePreview() {
     return { getSnapshot: () => state, subscribe: () => () => {} };
   }, [voiceActive, count, view, self, mode]);
   const roomVoice = voice?.getSnapshot().room;
+  const voicePreview = useRoomVoicePreview(view === "viewer");
   const localPeerId = view === "host" ? HOST_ID : self;
   const remotePeers = (view === "host" ? routedViewers.map(viewer => viewer.peerId) : [HOST_ID, ...routedViewers.map(viewer => viewer.peerId)])
     .filter(id => id !== localPeerId);
@@ -197,6 +199,10 @@ export function PeoplePreview() {
           peerName: id => viewers.find(viewer => viewer.peerId === id)?.label ?? hostName })}
       /> : null}
     </details>
+    {voiceActive && <details className="cp-disclosure">
+      <summary>{t("voice.settings")}</summary>
+      {voicePreview.settings}
+    </details>}
     <div className="cp-connection-panel">
       <RouteTree hostPeerId={HOST_ID} hostLabel={hostName} viewers={viewers} pictureActive={sourceActive} voice={roomVoice}
         selfPeerId={view === "viewer" ? self : HOST_ID} selectedPeerId={selectedViewer?.peerId}

@@ -63,9 +63,13 @@ const approval = `http://127.0.0.1:39721/client?site=${encodeURIComponent(site)}
 const controlPort = 39722;
 const selectedApp = { url: new URL(approval), port: controlPort };
 
-function mount(activated = false, state: "idle" | "ready" = "idle", android = false, automatic = false) {
+function mount(activated = false, state: "idle" | "ready" = "idle", android = false, automatic = false, isolated = false) {
   const popup = { closed: false, close: vi.fn(() => { popup.closed = true; }) };
-  const window = Object.assign(new EventTarget(), { open: vi.fn((): typeof popup | null => popup), location: { origin: site, assign: vi.fn() } });
+  const polls = new Map<number, () => void>();
+  let nextPoll = 0;
+  const window = Object.assign(new EventTarget(), { crossOriginIsolated: isolated,
+    setInterval: (run: () => void) => { const id = ++nextPoll; polls.set(id, run); return id; },
+    clearInterval: (id: number) => polls.delete(id), open: vi.fn((): typeof popup | null => popup), location: { origin: site, assign: vi.fn() } });
   const document = Object.assign(new EventTarget(), { visibilityState: "visible" });
   const native = {
     discoverNativeConnect: vi.fn(async (_options: { signal: AbortSignal; waitForPermission?: boolean }): Promise<{ url: URL; port: number } | null> =>
@@ -102,7 +106,7 @@ function mount(activated = false, state: "idle" | "ready" = "idle", android = fa
   }
   const activateElsewhere = () => { activated = true; window.dispatchEvent(new Event("activation")); };
   const openApproval = async () => { await operation.connect(); await operation.connect(); };
-  return { ...operation, openApproval, popup, window, document, native, pending, help, showHelp, setState, setBuild, activateClient, activateElsewhere, onConnected, message };
+  return { ...operation, openApproval, popup, polls, window, document, native, pending, help, showHelp, setState, setBuild, activateClient, activateElsewhere, onConnected, message };
 }
 
 describe("App connection approval", () => {
@@ -119,6 +123,43 @@ describe("App connection approval", () => {
       expect(page.setState).toHaveBeenLastCalledWith("ready");
       expect(page.window.open).not.toHaveBeenCalled();
     } finally { page.cleanup(); }
+  });
+
+  it("confirms isolated App approval by polling after COOP severs the popup", async () => {
+    const page = mount(false, "idle", false, false, true);
+    await page.openApproval();
+    page.popup.closed = true;
+    expect(page.polls.size).toBe(1);
+    for (const poll of page.polls.values()) poll();
+    await settle();
+    expect(page.setState).toHaveBeenLastCalledWith("approving");
+    await page.connect();
+    expect(page.window.open).toHaveBeenCalledTimes(2);
+    expect(page.polls.size).toBe(1);
+    page.native.discoverNativeHealth.mockResolvedValue({ port: controlPort });
+    for (const poll of page.polls.values()) poll();
+    await settle();
+    expect(page.setState).toHaveBeenLastCalledWith("ready");
+    expect(page.onConnected).toHaveBeenCalledOnce();
+    expect(page.polls.size).toBe(0);
+    page.cleanup();
+  });
+
+  it("cancels isolated approval while an authorization check is pending", async () => {
+    const page = mount(false, "idle", false, false, true);
+    await page.openApproval();
+    let approved!: (value: object) => void;
+    page.native.discoverNativeHealth.mockImplementationOnce(() => new Promise(resolve => { approved = resolve; }));
+    for (const poll of page.polls.values()) poll();
+    const attempt = page.pending.current!;
+    attempt.cancel!();
+    approved({ port: controlPort });
+    await settle();
+    expect(attempt.controller.signal.aborted).toBe(true);
+    expect(page.polls.size).toBe(0);
+    expect(page.setState).toHaveBeenLastCalledWith("idle");
+    expect(page.onConnected).not.toHaveBeenCalled();
+    page.cleanup();
   });
   it("uses the approved App's build and drops credentials from the update input", async () => {
     const page = mount(true);

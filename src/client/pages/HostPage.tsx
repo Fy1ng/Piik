@@ -34,14 +34,15 @@ import { PlaybackControls } from "../components/living/PlaybackControls";
 import { CopyRoomInvite, RoomInviteField } from "../components/living/RoomInviteControls";
 import { useTheaterMode } from "../components/living/use-theater-mode";
 import { useHostPreviewPlayback } from "../components/living/use-host-preview-playback";
-import { readRoomPreferences, saveRoomPreferences } from "../lib/room-preferences";
+import { applyMicrophoneProcessingMode, readRoomPreferences, resolveMicrophoneProcessingMode, saveRoomPreferences } from "../lib/room-preferences";
 import type { VideoFit } from "../media/video-geometry";
 import type { RoomInteractionSession } from "../lib/room-interactions";
 import type { RoomVoiceSession } from "../room-voice/session";
 import { useRoomVoiceMetrics, useRoomVoiceSnapshot } from "../room-voice/use-room-voice-state";
 import { describeVoiceConnection, voiceConnectionDetails } from "../room-voice/VoiceConnectionDetails";
 import { RoomVoicePanel, RoomVoiceControls, RoomVoiceSettings } from "../room-voice/RoomVoicePanel";
-import { HostAudio } from "../media/host-audio";
+import { HostAudio, type CommentaryInput } from "../media/host-audio";
+import type { MicrophoneProcessingMode } from "../media/voice-isolator/types";
 import { browserCaptureDevices } from "../media/capture-devices";
 import { ShareMicrophoneSettings } from "../components/living/ShareMicrophoneSettings";
 import {
@@ -411,7 +412,9 @@ export function HostPage({
   const audioAvailableRef = useRef(false);
   const [commentary, setCommentary] = useState(false);
   const [commentaryBusy, setCommentaryBusy] = useState(false);
-  const [commentaryInput, setCommentaryInput] = useState({ deviceId: "", volume: 1, voiceProcessing: true });
+  const [commentaryInput, setCommentaryInput] = useState<CommentaryInput>(() => ({
+    deviceId: "", volume: 1, ...readRoomPreferences().commentaryProcessing,
+  }));
   const commentaryOperationRef = useRef<object | null>(null);
   const [interactionSession, setInteractionSession] = useState<RoomInteractionSession | null>(null);
   const [roomVoiceSession, setRoomVoiceSession] = useState<RoomVoiceSession | null>(null);
@@ -992,7 +995,7 @@ export function HostPage({
     audioAvailableRef.current = false;
     commentaryOperationRef.current = null;
     setCommentary(false); setCommentaryBusy(false);
-    setCommentaryInput({ deviceId: "", volume: 1, voiceProcessing: true });
+    setCommentaryInput(previous => ({ ...previous, deviceId: "", volume: 1 }));
     shareVolumeChangeRef.current = null;
     commitShareVolume({ level: 1, muted: false });
     streamRef.current?.getTracks().forEach((track) => track.stop());
@@ -3352,6 +3355,13 @@ export function HostPage({
     }
   }
 
+  function changeCommentaryProcessing(mode: MicrophoneProcessingMode): void {
+    const settings = applyMicrophoneProcessingMode(commentaryInput, mode);
+    setCommentaryInput(settings);
+    saveRoomPreferences({ commentaryProcessing: settings });
+    hostAudioRef.current?.microphoneInput?.setProcessingMode(mode);
+  }
+
   function changeCommentaryVolume(volume: number): void {
     setCommentaryInput(previous => ({ ...previous, volume }));
     const generation = activeGenerationRef.current;
@@ -4365,8 +4375,9 @@ export function HostPage({
                     deviceId={commentaryInput.deviceId}
                     onDevice={deviceId => { void changeCommentary(true, { ...commentaryInput, deviceId }); }}
                     loadDevices={loadMicrophoneDevices}
-                    voiceProcessing={nativeActive ? undefined : commentaryInput.voiceProcessing}
-                    onVoiceProcessing={voiceProcessing => { void changeCommentary(true, { ...commentaryInput, voiceProcessing }); }} /> : null}
+                    processingMode={nativeActive ? undefined : resolveMicrophoneProcessingMode(commentaryInput)}
+                    onProcessingMode={changeCommentaryProcessing}
+                    microphoneInput={nativeActive ? null : hostAudioRef.current?.microphoneInput} /> : null}
               {phase === "live" && nativeActive && nativeSourceSelectionRef.current?.target.kind === "display" &&
                 nativeConnection.current?.supportsMixedAudio && nativeConnection.current.health.nativeMedia.systemAudio ? (
                 <div className="lr-door-group lr-source-audio-settings">

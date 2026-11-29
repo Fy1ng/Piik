@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { viewerRoutePreferenceSchema } from "../../shared/protocol";
 import { remoteControlModeSchema, remoteShortcutKeySchema } from "../remote-control/protocol";
+import { isVoiceIsolatorModel, VOICE_ISOLATOR_MODELS, type MicrophoneProcessingMode } from "../media/voice-isolator/types";
 import { MAX_PLAYBACK_BUFFER_TARGET_MS } from "../webrtc/receiver-buffer-target";
 
 const STORAGE_KEY = "piik:room-preferences:v1";
@@ -23,8 +24,13 @@ const roomPreferencesSchema = z.object({
     speed: z.number().min(CHAT_OVERLAY_LIMITS.speed[0]).max(CHAT_OVERLAY_LIMITS.speed[1]).default(CHAT_OVERLAY_DEFAULTS.speed),
     colorBySender: z.boolean().default(CHAT_OVERLAY_DEFAULTS.colorBySender),
   }).default(CHAT_OVERLAY_DEFAULTS),
-  voiceInput: z.object({ deviceId: z.string(), volume: z.number().min(0).max(2), voiceProcessing: z.boolean() })
-    .default({ deviceId: "", volume: 1, voiceProcessing: true }),
+  voiceInput: z.object({
+    deviceId: z.string(), volume: z.number().min(0).max(2), voiceProcessing: z.boolean(),
+    noiseModel: z.enum(VOICE_ISOLATOR_MODELS).optional().catch(undefined),
+  }).default({ deviceId: "", volume: 1, voiceProcessing: true }),
+  commentaryProcessing: z.object({
+    voiceProcessing: z.boolean(), noiseModel: z.enum(VOICE_ISOLATOR_MODELS).optional().catch(undefined),
+  }).default({ voiceProcessing: true }),
   voiceListeningVolume: z.number().min(0).max(2).default(1),
   keyboardPage: z.enum(REMOTE_KEYBOARD_PAGES).default("letters"),
   combineKeys: z.boolean().default(false),
@@ -37,6 +43,15 @@ const roomPreferencesSchema = z.object({
   remoteControlMode: remoteControlModeSchema.exclude(["off"]).default("ask"),
 });
 export type RoomPreferences = z.infer<typeof roomPreferencesSchema>;
+type MicrophonePreference = RoomPreferences["commentaryProcessing"];
+
+export function resolveMicrophoneProcessingMode(input: MicrophonePreference): MicrophoneProcessingMode {
+  return input.noiseModel ?? (input.voiceProcessing ? "browser" : "off");
+}
+
+export function applyMicrophoneProcessingMode<T extends MicrophonePreference>(input: T, mode: MicrophoneProcessingMode): T {
+  return { ...input, voiceProcessing: mode !== "off", noiseModel: isVoiceIsolatorModel(mode) ? mode : undefined };
+}
 
 // Personal choices belong to this Browser origin, never to a room grant or
 // held input. Other preference owners (quality, language, theme) stay separate.

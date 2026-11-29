@@ -1,3 +1,5 @@
+import type { MicrophoneProcessingMode } from "./voice-isolator/types";
+
 type DisplayMediaAudioHints = DisplayMediaStreamOptions & {
   systemAudio?: "include" | "exclude";
   windowAudio?: "exclude" | "window" | "system";
@@ -16,6 +18,11 @@ export function audioInputConstraints(voiceProcessing: boolean): BrowserAudioCon
     // Keep music/virtual inputs on the same unprocessed, stereo request as screen audio.
     ...(!voiceProcessing ? { voiceIsolation: false, channelCount: { ideal: 2 } } : {}),
   };
+}
+
+export function microphoneInputConstraints(mode: MicrophoneProcessingMode): BrowserAudioConstraints {
+  if (mode === "browser" || mode === "off") return audioInputConstraints(mode === "browser");
+  return { echoCancellation: true, noiseSuppression: false, autoGainControl: false, voiceIsolation: false, channelCount: 1 };
 }
 
 export function displayMediaOptions(

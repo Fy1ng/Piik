@@ -21,6 +21,7 @@ export function ShareMicrophoneSettings({ available, enabled, disabled, roomMicr
     {enabled && roomMicrophone ? <small role="status">
       {vis ? <><Glyph name="microphone" size={14} /> ×2<span className="visually-hidden">{t("host.commentary.duplicate")}</span></> : t("host.commentary.duplicate")}
     </small> : null}
-    {enabled ? <MicrophoneSettings {...settings} host enabled={enabled} disabled={!available || disabled} /> : null}
+    {(enabled || settings.processingMode) && <MicrophoneSettings {...settings} host enabled={enabled}
+      processingOnly={!enabled} disabled={!available || disabled} />}
   </div>;
 }

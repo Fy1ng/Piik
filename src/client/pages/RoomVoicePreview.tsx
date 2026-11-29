@@ -1,3 +1,4 @@
+import { applyMicrophoneProcessingMode } from "../lib/room-preferences";
 import { useEffect, useMemo, useState } from "react";
 import { RoomVoiceControls, RoomVoicePanel, RoomVoiceSettings, type RoomVoiceView } from "../room-voice/RoomVoicePanel";
 import type { RoomVoiceSnapshot } from "../room-voice/session";
@@ -50,6 +51,8 @@ export function useRoomVoicePreview(viewer: boolean, crowded = false) {
       startMicrophone: async () => { setState(current => ({ ...current, microphone: true })); },
       stopMicrophone: () => setState(current => ({ ...current, microphone: false })),
       deafen: deafened => setState(current => ({ ...current, deafened })),
+      microphoneInput: null,
+      setProcessingMode: mode => setState(current => ({ ...current, input: applyMicrophoneProcessingMode(current.input, mode) })),
       configureInput: async patch => { setState(current => ({ ...current, input: { ...current.input, ...patch } })); },
       setVolume: volume => setState(current => ({ ...current, input: { ...current.input, volume } })),
       setListeningVolume: listeningVolume => setState(current => ({ ...current, listeningVolume })),
@@ -67,7 +70,7 @@ export function useRoomVoicePreview(viewer: boolean, crowded = false) {
     };
   }, [state]);
   return { room: session.getSnapshot().room, controls: <RoomVoiceControls session={session} />,
-    settings: <RoomVoiceSettings session={session} />,
+    settings: <RoomVoiceSettings session={session} preview />,
     content: (onSelect: (peerId: string, trigger: HTMLButtonElement) => void) =>
       <RoomVoicePanel session={session} names={names} onSelectParticipant={onSelect} /> };
 }

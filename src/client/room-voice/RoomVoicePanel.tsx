@@ -1,3 +1,4 @@
+import { resolveMicrophoneProcessingMode } from "../lib/room-preferences";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { Btn } from "../components/living/primitives";
 import { MicrophoneSettings } from "../components/living/MicrophoneSettings";
@@ -17,7 +18,7 @@ import { describeVoiceParticipant } from "./participant-presentation";
 import "./room-voice.css";
 
 export type RoomVoiceView = Pick<RoomVoiceSession, "subscribe" | "getSnapshot" | "resumeAudio" | "command" |
-  "startMicrophone" | "stopMicrophone" | "muteVoice" | "deafen" | "configureInput" | "setVolume" | "setListeningVolume" | "setPeerVolume" | "activity" | "microphones">;
+  "startMicrophone" | "stopMicrophone" | "muteVoice" | "deafen" | "configureInput" | "setVolume" | "setListeningVolume" | "setPeerVolume" | "activity" | "microphones" | "microphoneInput" | "setProcessingMode">;
 interface Props { session: RoomVoiceView }
 
 function useVoiceLevels(session: RoomVoiceView, enabled: boolean, localOnly = false): ReadonlyMap<string, number> {
@@ -86,14 +87,15 @@ export function RoomVoiceControls({ session }: Props) {
 }
 
 // Capture and transport belong to the session above this movable window.
-export function RoomVoiceSettings({ session }: Props) {
+export function RoomVoiceSettings({ session, preview }: Props & { preview?: boolean }) {
   const state = useSyncExternalStore(session.subscribe, session.getSnapshot);
   const { t } = useCopy();
   return <div className="lr-floating-scroll lr-interaction-settings lr-voice-settings">
     <MicrophoneSettings host={state.role === "host"} enabled={state.microphone} disabled={state.capturePending}
       loadDevices={session.microphones} deviceId={state.input.deviceId} onDevice={deviceId => void session.configureInput({ deviceId })}
       volume={state.input.volume} onVolume={value => session.setVolume(value)}
-      voiceProcessing={state.input.voiceProcessing} onVoiceProcessing={voiceProcessing => void session.configureInput({ voiceProcessing })} />
+      processingMode={resolveMicrophoneProcessingMode(state.input)} onProcessingMode={mode => session.setProcessingMode(mode)}
+      microphoneInput={session.microphoneInput} preview={preview} />
     <div className="lr-door-group lr-audio-settings" role="group" aria-label={t("voice.listening")}>
       <AudioVolumeControl volume={state.listeningVolume} onVolume={value => session.setListeningVolume(value)}
         label="voice.listeningVolume" icon="headphones" hint="hint-volume" hintText="voice.listeningVolumeHint" />

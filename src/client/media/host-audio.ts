@@ -2,8 +2,9 @@ import type { BrowserCaptureSource } from "./quality";
 import { audioInputConstraints } from "./audio-capture";
 import { MicrophoneInput } from "./microphone-input";
 import { acquireMediaStream } from "./capture-stream";
+import { resolveMicrophoneProcessingMode, type RoomPreferences } from "../lib/room-preferences";
 
-export interface CommentaryInput { deviceId: string; volume: number; voiceProcessing: boolean }
+export type CommentaryInput = RoomPreferences["voiceInput"];
 
 // The Host owns video. This owner mixes source sound and optional commentary
 // into one stable output, independently of playback and room voice.
@@ -27,6 +28,7 @@ export class HostAudio {
   get sourceAudioAvailable(): boolean { return this.source.getAudioTracks().some(track => track.readyState === "live"); }
   get audioAvailable(): boolean { return this.sourceAudioAvailable || this.microphone !== null; }
   get commentaryAvailable(): boolean { return this.context !== null && this.destination !== null; }
+  get microphoneInput(): MicrophoneInput | null { return this.microphone; }
   private output(): MediaStream {
     return this.destination ? new MediaStream([...this.source.getVideoTracks(), ...this.destination.stream.getAudioTracks()]) : this.source;
   }
@@ -84,14 +86,15 @@ export class HostAudio {
     let stream: MediaStream | undefined, input: MicrophoneInput | undefined;
     try {
       const resumed = Promise.all([context.resume(), this.context.resume()]).then(() => true, () => false);
-      stream = await acquireMediaStream(() => navigator.mediaDevices.getUserMedia({ audio: { ...audioInputConstraints(settings.voiceProcessing),
+      const mode = resolveMicrophoneProcessingMode(settings);
+      stream = await acquireMediaStream(() => navigator.mediaDevices.getUserMedia({ audio: { ...audioInputConstraints(mode !== "off"),
         ...(settings.deviceId ? { deviceId: { exact: settings.deviceId } } : {}) }, video: false }), request.signal);
       if (!await resumed) throw new Error("Microphone audio could not start");
       request.signal.throwIfAborted();
       if (!stream.getAudioTracks().some(track => track.readyState === "live")) throw new Error("No live microphone");
       input = new MicrophoneInput(stream, context, settings.volume, () => {
         if (this.microphone === input) { this.microphoneRequest?.abort(); this.clearMicrophone(); }
-      });
+      }, { mode });
       const node = this.context.createMediaStreamSource(input.stream);
       node.connect(this.gain!);
       const previousInput = this.microphone, previousNode = this.microphoneNode;

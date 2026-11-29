@@ -105,12 +105,14 @@ export function AppConnectionButton({ onConnected }: AppConnectionProps) {
     const signal = attempt.controller.signal;
     let native: typeof import("../../native/client") | undefined;
     let approving = false;
+    let approvalPoll: number | undefined;
+    const isolated = window.crossOriginIsolated === true;
     let waking = false;
     let approval: { url: URL; port: number } | undefined;
     const verifyApproval = async (reported = false) => {
       if (!approval || approving || signal.aborted) return;
       approving = true;
-      const health = await native?.discoverNativeHealth({ signal, port: approval.port, waitForPermission: !manage }).catch(error => {
+      const health = await native?.discoverNativeHealth({ signal, port: approval.port, waitForPermission: !manage && !isolated }).catch(error => {
         if (!signal.aborted && native && error instanceof native.NativeCompatibilityError) finish("incompatible");
         return null;
       });
@@ -127,7 +129,7 @@ export function AppConnectionButton({ onConnected }: AppConnectionProps) {
         activateClient(health.port);
         onConnected?.();
       } else if (reported) finish("unavailable");
-      else if (attempt.popup?.closed) finish("idle");
+      else if (!isolated && attempt.popup?.closed) finish("idle");
     };
     const onMessage = (event: MessageEvent) => {
       if (!attempt.popup || event.source !== attempt.popup || event.origin !== approval?.url.origin ||
@@ -161,6 +163,7 @@ export function AppConnectionButton({ onConnected }: AppConnectionProps) {
     window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onVisible);
     signal.addEventListener("abort", () => {
+      if (approvalPoll !== undefined) window.clearInterval(approvalPoll);
       window.removeEventListener("message", onMessage);
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisible);
@@ -185,14 +188,21 @@ export function AppConnectionButton({ onConnected }: AppConnectionProps) {
         }
         approval = selected;
         attempt.open = () => {
-          if (signal.aborted || attempt.popup) return;
+          if (signal.aborted || (attempt.popup && (!isolated || !attempt.popup.closed))) return;
           const destination = new URL(selected.url);
           if (manage) destination.searchParams.delete("site");
-          attempt.popup = window.open(destination.href, "_blank");
-          if (!attempt.popup) { finish("unavailable"); return; }
-          attempt.open = undefined;
+          const popup = window.open(destination.href, "_blank");
+          if (!popup) {
+            if (!attempt.popup) finish("unavailable");
+            return;
+          }
+          attempt.popup = popup;
           if (manage) finish("ready", true);
-          else { setState("approving"); help.current?.hidePopover(); }
+          else {
+            setState("approving");
+            if (isolated) approvalPoll ??= window.setInterval(() => void verifyApproval(), 1200);
+            else { attempt.open = undefined; help.current?.hidePopover(); }
+          }
         };
         setAutomaticHint(automatic && !manage);
         setState(manage ? "ready" : "approval");
@@ -213,6 +223,9 @@ export function AppConnectionButton({ onConnected }: AppConnectionProps) {
     } else await discover();
   }
 
+  const isolatedApproval = state === "approving" && typeof window !== "undefined" && window.crossOriginIsolated;
+  const helpAction = state === "approval" || state === "ready" || isolatedApproval ? "client.connect.open"
+    : state === "waking" ? "client.connect.continue" : "common.retry";
   const busy = state === "busy" || state === "waking" || state === "approving";
   const passiveDiscovery = state === "busy" && pending.current?.automatic;
   const label = t(state === "busy" ? "client.connect.discovering" : state === "approving" ? "client.connect.approving" : state === "approval" ? "client.connect.found" :
@@ -227,14 +240,14 @@ export function AppConnectionButton({ onConnected }: AppConnectionProps) {
     autoOpen={automaticHint} place="below" align="end">
     <button ref={trigger} type="button" className={`lr-btn is-compact lr-app-connect${state === "ready" ? " is-ready" : ""}`}
       aria-label={title} aria-busy={busy || undefined} data-update={availableUpdate || undefined}
-      popoverTarget={failed || state === "approval" ? helpId : undefined} aria-haspopup="dialog"
-      onClick={failed || state === "approval" ? undefined : event => {
+      popoverTarget={failed || state === "approval" || isolatedApproval ? helpId : undefined} aria-haspopup="dialog"
+      onClick={failed || state === "approval" || isolatedApproval ? undefined : event => {
         // Failure may attach popoverTarget during this click; do not toggle the
         // recovery card closed immediately after opening it.
         event.preventDefault();
         checkRelease();
         void connect();
-      }} disabled={busy && !passiveDiscovery}>
+      }} disabled={busy && !passiveDiscovery && !isolatedApproval}>
       <Glyph name={availableUpdate ? "arrowUp" : state === "ready" ? "check" : busy ? "loader" : state === "unavailable" || state === "incompatible" ? "alert" : "window"}
         size={16} className={busy ? "lr-spin" : undefined} />
       {vis ? null : <span className="lr-cap">App</span>}
@@ -263,9 +276,11 @@ export function AppConnectionButton({ onConnected }: AppConnectionProps) {
       </p>}
       {update && <AppReleaseNotice update={update} />}
       <div className="lr-app-connect-actions">
-        {state !== "busy" && <button type="button" className="lr-btn" aria-label={t(state === "approval" || state === "ready" ? "client.connect.open" : state === "waking" ? "client.connect.continue" : "common.retry")} onClick={() => void connect()}>
-          <Glyph name={state === "approval" || state === "ready" ? "arrowRight" : "refresh"} size={16} /><span className={vis ? "visually-hidden" : undefined}>{t(state === "approval" || state === "ready" ? "client.connect.open" : state === "waking" ? "client.connect.continue" : "common.retry")}</span>
+        {state !== "busy" && <button type="button" className="lr-btn" aria-label={t(helpAction)} onClick={() => void connect()}>
+          <Glyph name={helpAction === "client.connect.open" ? "arrowRight" : "refresh"} size={16} /><span className={vis ? "visually-hidden" : undefined}>{t(helpAction)}</span>
         </button>}
+        {isolatedApproval && <button type="button" className="lr-btn" aria-label={t("common.cancel")}
+          onClick={() => pending.current?.cancel?.()}><Glyph name="x" size={16} />{!vis && t("common.cancel")}</button>}
         {failed && wakeURL && <a className="lr-btn" href={wakeURL} onClick={event => { event.preventDefault(); void connect(true); }}>
           <Glyph name="window" size={16} /><span className={vis ? "visually-hidden" : undefined}>{t("client.connect.wakeApp")}</span>
         </a>}

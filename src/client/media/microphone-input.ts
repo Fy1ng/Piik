@@ -55,11 +55,19 @@ export class MicrophoneInput {
     this.listeners.forEach(listener => listener());
   }
 
-  private async applyConstraints(mode: MicrophoneProcessingMode): Promise<void> {
-    if (this.closed || this.appliedMode === mode) return;
-    const constraints = microphoneInputConstraints(mode);
+  private desiredConstraintsMode(attaching = false): MicrophoneProcessingMode | undefined {
+    if (this.recording) return isVoiceIsolatorModel(this.mode) ? this.mode : "scicom-c22-int8";
+    if (isVoiceIsolatorModel(this.mode)) return (attaching || this.controller?.node) ? this.mode : "browser";
+    return this.mode;
+  }
+
+  private async syncConstraints(attaching = false, fallback?: MicrophoneProcessingMode): Promise<void> {
+    if (this.closed) return;
+    const target = this.desiredConstraintsMode(attaching) ?? fallback;
+    if (!target || this.appliedMode === target) return;
+    const constraints = microphoneInputConstraints(target);
     await this.track.applyConstraints({ ...constraints, ...(this.mono ? { channelCount: 1 } : {}) });
-    this.appliedMode = mode;
+    this.appliedMode = target;
   }
 
   private enqueue(work: () => Promise<void>): Promise<void> {
@@ -82,14 +90,16 @@ export class MicrophoneInput {
     if (this.closed || (mode === this.mode && this.snapshot.phase !== "fallback")) return;
     this.mode = mode;
     const generation = ++this.generation;
-    this.recording?.abort();
+    const recording = this.recording;
+    this.recording = undefined;
+    recording?.abort();
     this.detach();
     this.unwatch?.();
     this.unwatch = undefined;
     const current = () => !this.closed && generation === this.generation;
     if (!isVoiceIsolatorModel(mode)) {
       this.report(IDLE_DENOISER);
-      void this.enqueue(async () => { if (current()) await this.applyConstraints(mode); }).catch(() => {});
+      void this.enqueue(async () => { if (current()) await this.syncConstraints(); }).catch(() => {});
       return;
     }
     this.report({ phase: "downloading", progress: 0, modelId: mode });
@@ -97,9 +107,9 @@ export class MicrophoneInput {
       if (!current()) return;
       this.detach();
       this.report(snapshot);
-      void this.enqueue(async () => { if (current()) await this.applyConstraints("browser"); }).catch(() => {});
+      void this.enqueue(async () => { if (current()) await this.syncConstraints(); }).catch(() => {});
     };
-    void this.enqueue(async () => { if (current()) await this.applyConstraints("browser"); }).catch(() => {});
+    void this.enqueue(async () => { if (current()) await this.syncConstraints(); }).catch(() => {});
     void loadVoiceprint().then(voiceprint => {
       if (!current()) return;
       const controller = this.controller = new VoiceIsolatorController(this.context, mode, voiceprint?.pcm16 ?? null, snapshot => {
@@ -109,7 +119,7 @@ export class MicrophoneInput {
         if (!ready || controller.node) { this.report(snapshot); return; }
         void this.enqueue(async () => {
           if (!current() || this.controller !== controller) return;
-          await this.applyConstraints(mode);
+          await this.syncConstraints(true);
           if (!current() || this.controller !== controller) return;
           if (!controller.node) {
             controller.connect(this.source, this.gain);
@@ -137,16 +147,14 @@ export class MicrophoneInput {
     try {
       await this.enqueue(async () => {
         signal.throwIfAborted();
-        await this.applyConstraints("scicom-c22-int8");
+        await this.syncConstraints();
       });
       return await recordVoiceprintFromStream(this.captured, this.context, { ...options, signal });
     } finally {
       caller?.removeEventListener("abort", abort);
       if (this.recording === request) {
         this.recording = undefined;
-        const mode = this.mode;
-        const restore = isVoiceIsolatorModel(mode) ? (this.controller?.node ? mode : "browser") : mode ?? previous;
-        if (restore) await this.enqueue(() => this.applyConstraints(restore)).catch(() => {});
+        await this.enqueue(() => this.syncConstraints(false, previous)).catch(() => {});
       }
     }
   }

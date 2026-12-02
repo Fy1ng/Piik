@@ -125,11 +125,16 @@ describe("App connection approval", () => {
     } finally { page.cleanup(); }
   });
 
-  it("confirms isolated App approval by polling after COOP severs the popup", async () => {
-    const page = mount(false, "idle", false, false, true);
+  it.each([true, false])("confirms App approval by polling after COOP severs the popup (isolated: %s)", async isolated => {
+    const page = mount(false, "idle", false, false, isolated);
     await page.openApproval();
     page.popup.closed = true;
     expect(page.polls.size).toBe(1);
+    page.native.discoverNativeHealth.mockResolvedValue(null);
+    page.window.dispatchEvent(new Event("focus"));
+    await settle();
+    expect(page.pending.current).not.toBeNull();
+    expect(page.setState).toHaveBeenLastCalledWith("approving");
     for (const poll of page.polls.values()) poll();
     await settle();
     expect(page.setState).toHaveBeenLastCalledWith("approving");
@@ -145,9 +150,10 @@ describe("App connection approval", () => {
     page.cleanup();
   });
 
-  it("cancels isolated approval while an authorization check is pending", async () => {
-    const page = mount(false, "idle", false, false, true);
+  it.each([true, false])("cancels approval while an authorization check is pending (isolated: %s)", async isolated => {
+    const page = mount(false, "idle", false, false, isolated);
     await page.openApproval();
+    page.popup.closed = true;
     let approved!: (value: object) => void;
     page.native.discoverNativeHealth.mockImplementationOnce(() => new Promise(resolve => { approved = resolve; }));
     for (const poll of page.polls.values()) poll();
@@ -418,15 +424,19 @@ describe("App connection approval", () => {
     page.cleanup();
   });
 
-  it("releases an unapproved closed window on focus and permits retry", async () => {
+  it("keeps a COOP-severed approval active on unapproved focus until cancelled, then permits retry", async () => {
     const page = mount();
     await page.openApproval();
     page.native.discoverNativeHealth.mockResolvedValue(null);
     page.popup.closed = true;
     page.window.dispatchEvent(new Event("focus"));
     await settle();
+    expect(page.pending.current).not.toBeNull();
+    expect(page.setState).toHaveBeenLastCalledWith("approving");
+    page.pending.current!.cancel!();
     expect(page.pending.current).toBeNull();
     expect(page.setState).toHaveBeenLastCalledWith("idle");
+    expect(page.polls.size).toBe(0);
     page.message();
     expect(page.native.discoverNativeHealth).toHaveBeenCalledTimes(2);
     await page.openApproval();

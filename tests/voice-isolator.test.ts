@@ -130,3 +130,167 @@ it.each([[8, 6], [6, 4]])("streams with %i layers and %i heads, preserves enroll
   expect(step.release).toHaveBeenCalledOnce();
   expect(enroll.release).toHaveBeenCalledOnce();
 });
+
+it("keeps voiceprint state intact on IndexedDB abort and synchronizes commits across tabs", async () => {
+  let stored: unknown;
+  let abortNextWrite = false;
+  const fakeDb = {
+    objectStoreNames: { contains: () => true },
+    createObjectStore: vi.fn(),
+    transaction: (_name: string, mode?: string) => {
+      const tx: { oncomplete?: () => void; onabort?: () => void; onerror?: () => void; error: Error | null; objectStore: () => unknown } = {
+        error: null,
+        objectStore: () => ({
+          get: () => {
+            const req: { result?: unknown; onsuccess?: () => void } = {};
+            queueMicrotask(() => { req.result = stored; req.onsuccess?.(); });
+            return req;
+          },
+          put: (value: unknown) => {
+            queueMicrotask(() => {
+              if (abortNextWrite) { tx.error = new Error("quota"); tx.onabort?.(); }
+              else { stored = value; tx.oncomplete?.(); }
+            });
+          },
+          delete: () => {
+            queueMicrotask(() => {
+              if (abortNextWrite) { tx.error = new Error("aborted"); tx.onabort?.(); }
+              else { stored = undefined; tx.oncomplete?.(); }
+            });
+          },
+        }),
+      };
+      if (mode !== "readwrite") return tx;
+      return tx;
+    },
+  };
+  vi.stubGlobal("indexedDB", {
+    open: () => {
+      const req: { result?: unknown; onsuccess?: () => void } = { result: fakeDb };
+      queueMicrotask(() => req.onsuccess?.());
+      return req;
+    },
+  });
+  const channels = new Set<FakeChannel>();
+  class FakeChannel {
+    onmessage: ((event: MessageEvent) => void) | null = null;
+    constructor(readonly name: string) { channels.add(this); }
+    postMessage(data: unknown) {
+      for (const peer of channels) if (peer !== this && peer.name === this.name) peer.onmessage?.({ data } as MessageEvent);
+    }
+    close() { channels.delete(this); }
+  }
+  vi.stubGlobal("BroadcastChannel", FakeChannel);
+
+  const tabA = await import("../src/client/media/voice-isolator/voiceprint-store");
+  vi.resetModules();
+  const tabB = await import("../src/client/media/voice-isolator/voiceprint-store");
+
+  const sample = { pcm16: new Int16Array(48_000).fill(777), sampleRate: 16_000 as const, durationMs: 3000, recordedAt: 10 };
+  const watchedA = vi.fn(), watchedB = vi.fn();
+  const unwatchA = tabA.subscribeVoiceprint(watchedA);
+  const unwatchB = tabB.subscribeVoiceprint(watchedB);
+  await tabA.saveVoiceprint(sample);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  expect((await tabB.loadVoiceprint())?.pcm16[0]).toBe(777);
+  expect(watchedB).toHaveBeenLastCalledWith(expect.objectContaining({ recordedAt: 10 }));
+
+  abortNextWrite = true;
+  await expect(tabA.clearVoiceprint()).rejects.toThrow("aborted");
+  expect((await tabA.loadVoiceprint())?.pcm16[0]).toBe(777);
+  expect(watchedA).toHaveBeenCalledTimes(1);
+
+  abortNextWrite = false;
+  await tabA.clearVoiceprint();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  expect(await tabA.loadVoiceprint()).toBeNull();
+  expect(await tabB.loadVoiceprint()).toBeNull();
+  expect(watchedB).toHaveBeenLastCalledWith(null);
+  unwatchA();
+  unwatchB();
+});
+
+it("keeps raw Scicom constraints when recording abort races with mode switch or fallback", async () => {
+  vi.stubGlobal("indexedDB", undefined);
+  const controllers: Array<{
+    modelId: string; node?: object; report: (s: unknown) => void;
+    connect: ReturnType<typeof vi.fn>; dispose: ReturnType<typeof vi.fn>; applyVoiceprint: ReturnType<typeof vi.fn>;
+  }> = [];
+  vi.doMock("../src/client/media/voice-isolator/controller", () => ({
+    loadMicrophoneWorklet: vi.fn(async () => {}),
+    VoiceIsolatorController: class {
+      node?: object;
+      connect = vi.fn(() => { this.node = {}; });
+      dispose = vi.fn();
+      applyVoiceprint = vi.fn();
+      constructor(_ctx: unknown, readonly modelId: string, _vp: unknown, readonly report: (s: unknown) => void) {
+        controllers.push(this);
+      }
+    },
+  }));
+  const { MicrophoneInput } = await import("../src/client/media/microphone-input");
+
+  let pendingConstraint: (() => void) | undefined;
+  const applied: MediaTrackConstraints[] = [];
+  let holdNext = false;
+  const track = Object.assign(new EventTarget(), {
+    onended: null as (() => void) | null,
+    contentHint: "",
+    stop: vi.fn(),
+    applyConstraints: vi.fn((c: MediaTrackConstraints) => {
+      applied.push(c);
+      if (holdNext) {
+        holdNext = false;
+        return new Promise<void>(resolve => { pendingConstraint = resolve; });
+      }
+      return Promise.resolve();
+    }),
+  });
+  const captured = { getAudioTracks: () => [track], getTracks: () => [track] } as unknown as MediaStream;
+  const outTrack = { contentHint: "", stop: vi.fn() };
+  const node = () => ({ connect: vi.fn(), disconnect: vi.fn() });
+  const context = {
+    currentTime: 0, sampleRate: 48_000,
+    createGain: () => Object.assign(node(), { gain: { value: 1, setTargetAtTime: vi.fn() } }),
+    createAnalyser: () => Object.assign(node(), { fftSize: 256, getFloatTimeDomainData: vi.fn() }),
+    createMediaStreamSource: () => node(),
+    createMediaStreamDestination: () => ({ stream: { getAudioTracks: () => [outTrack], getTracks: () => [outTrack] } }),
+    close: vi.fn(async () => {}),
+  } as unknown as AudioContext;
+
+  const mic = new MicrophoneInput(captured, context, 1, () => {}, { mode: "scicom-c22-int8" });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  holdNext = true;
+  const recording = mic.captureRawSample().catch(() => {});
+  await new Promise(resolve => setTimeout(resolve, 10));
+  mic.setProcessingMode("scicom-c10m-int8");
+  await new Promise(resolve => setTimeout(resolve, 10));
+  controllers.at(-1)!.report({ phase: "enrolling", modelId: "scicom-c10m-int8", threads: 4 });
+  pendingConstraint!();
+  await recording;
+  await new Promise(resolve => setTimeout(resolve, 20));
+
+  expect(applied.at(-1)).toMatchObject({ echoCancellation: true, noiseSuppression: false, autoGainControl: false });
+
+  // A fallback while recording is active must not re-enable browser NS/AGC mid-recording,
+  // and must restore browser constraints once recording ends.
+  const recorderPort = { onmessage: (_message: { data: Float32Array }) => {}, postMessage: vi.fn(), close: vi.fn() };
+  vi.stubGlobal("AudioWorkletNode", class {
+    readonly port = recorderPort;
+    connect() {}
+    disconnect() {}
+  });
+  const abortRecord = new AbortController();
+  const secondRecording = mic.captureRawSample({ signal: abortRecord.signal }).catch(() => {});
+  await new Promise(resolve => setTimeout(resolve, 10));
+  controllers.at(-1)!.report({ phase: "fallback", reason: "load-failed", modelId: "scicom-c10m-int8" });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  expect(applied.at(-1)).toMatchObject({ echoCancellation: true, noiseSuppression: false, autoGainControl: false });
+  abortRecord.abort();
+  await secondRecording;
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(applied.at(-1)).toEqual({ echoCancellation: true, noiseSuppression: true, autoGainControl: true });
+
+  mic.close();
+  vi.doUnmock("../src/client/media/voice-isolator/controller");
+});

@@ -7,6 +7,7 @@ export const voiceprintDurationMs = 3000;
 const sampleCount = voiceprintDurationMs * denoiserSampleRate / 1000;
 const storeName = "voiceprints";
 const key = "microphone";
+const channelName = "piik-voice-isolator";
 
 export interface Voiceprint {
   pcm16: Int16Array;
@@ -25,6 +26,7 @@ let db: Promise<IDBDatabase | null> | undefined;
 let current: Voiceprint | null | undefined;
 let read: Promise<Voiceprint | null> | undefined;
 let writes = Promise.resolve();
+let channel: BroadcastChannel | null | undefined;
 const listeners = new Set<(voiceprint: Voiceprint | null) => void>();
 
 function database(): Promise<IDBDatabase | null> {
@@ -43,37 +45,68 @@ function valid(value: Voiceprint | null | undefined): value is Voiceprint {
     value.sampleRate === denoiserSampleRate && value.durationMs === voiceprintDurationMs && Number.isFinite(value.recordedAt);
 }
 
-export function loadVoiceprint(): Promise<Voiceprint | null> {
-  if (current !== undefined) return Promise.resolve(current);
-  return read ??= database().then(database => {
-    if (!database) return null;
-    return new Promise<Voiceprint | null>(resolve => {
-      const request = database.transaction(storeName).objectStore(storeName).get(key);
-      request.onsuccess = () => resolve(valid(request.result) ? request.result : null);
-      request.onerror = () => resolve(null);
-    });
-  }).catch(() => null).then(value => {
-    if (current === undefined) current = value;
-    return current;
+function readFromStorage(storage: IDBDatabase): Promise<Voiceprint | null> {
+  return new Promise<Voiceprint | null>(resolve => {
+    const request = storage.transaction(storeName).objectStore(storeName).get(key);
+    request.onsuccess = () => resolve(valid(request.result) ? request.result : null);
+    request.onerror = () => resolve(null);
   });
 }
 
-function replace(voiceprint: Voiceprint | null): Promise<void> {
+function notify(voiceprint: Voiceprint | null): void {
   current = voiceprint;
   listeners.forEach(listener => listener(voiceprint));
-  writes = writes.then(async () => {
-    const storage = await database();
-    if (!storage) return;
-    await new Promise<void>((resolve, reject) => {
-      const transaction = storage.transaction(storeName, "readwrite");
-      const store = transaction.objectStore(storeName);
-      if (voiceprint) store.put(voiceprint, key);
-      else store.delete(key);
-      transaction.oncomplete = () => resolve();
-      transaction.onabort = transaction.onerror = () => reject(transaction.error);
+}
+
+function syncChannel(): BroadcastChannel | null {
+  if (channel !== undefined) return channel;
+  if (typeof BroadcastChannel !== "function") return channel = null;
+  try {
+    channel = new BroadcastChannel(channelName);
+    channel.onmessage = ({ data }: MessageEvent<{ type?: string; voiceprint?: Voiceprint | null }>) => {
+      if (data?.type !== "sync") return;
+      writes = writes.then(async () => {
+        const storage = await database();
+        const latest = storage ? await readFromStorage(storage) : (valid(data.voiceprint) ? data.voiceprint : null);
+        read = undefined;
+        notify(latest);
+      }).catch(() => {});
+    };
+  } catch { channel = null; }
+  return channel;
+}
+
+export function loadVoiceprint(): Promise<Voiceprint | null> {
+  syncChannel();
+  if (current !== undefined) return Promise.resolve(current);
+  return read ??= database().then(storage => storage ? readFromStorage(storage) : null)
+    .catch(() => null)
+    .then(value => {
+      if (current === undefined) current = value;
+      return current;
     });
-  }).catch(() => {});
-  return writes;
+}
+
+function replace(voiceprint: Voiceprint | null): Promise<void> {
+  const commit = writes.then(async () => {
+    const storage = await database();
+    if (storage) {
+      await new Promise<void>((resolve, reject) => {
+        const transaction = storage.transaction(storeName, "readwrite");
+        const store = transaction.objectStore(storeName);
+        if (voiceprint) store.put(voiceprint, key);
+        else store.delete(key);
+        transaction.oncomplete = () => resolve();
+        transaction.onabort = transaction.onerror = () =>
+          reject(transaction.error ?? new Error("Voiceprint storage transaction failed"));
+      });
+    }
+    read = undefined;
+    notify(voiceprint);
+    try { syncChannel()?.postMessage({ type: "sync", voiceprint }); } catch {}
+  });
+  writes = commit.catch(() => {});
+  return commit;
 }
 
 export function saveVoiceprint(voiceprint: Voiceprint): Promise<void> {
@@ -82,6 +115,7 @@ export function saveVoiceprint(voiceprint: Voiceprint): Promise<void> {
 }
 export function clearVoiceprint(): Promise<void> { return replace(null); }
 export function subscribeVoiceprint(listener: (voiceprint: Voiceprint | null) => void): () => void {
+  syncChannel();
   listeners.add(listener);
   return () => { listeners.delete(listener); };
 }

@@ -121,7 +121,7 @@ function MicrophoneProcessing({ processingMode: mode, onProcessingMode, micropho
             <Glyph name="microphone" size={14} />{!vis && t(saved ? "host.microphone.denoiser.rerecord" : "host.microphone.denoiser.record")}
           </button>
           {saved && <button type="button" className="lr-btn is-dense" aria-label={t("host.microphone.denoiser.clear")}
-            onClick={() => { setIssue(undefined); void clearVoiceprint(); }}>
+            onClick={() => { setIssue(undefined); void clearVoiceprint().catch(() => {}); }}>
             <Glyph name="x" size={14} />{!vis && t("host.microphone.denoiser.clear")}
           </button>}
         </>}

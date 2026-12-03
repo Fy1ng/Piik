@@ -1,3 +1,4 @@
+import { debugError } from "../lib/debug";
 import { microphoneInputConstraints } from "./audio-capture";
 import { VoiceIsolatorController } from "./voice-isolator/controller";
 import { IDLE_DENOISER, isVoiceIsolatorModel, type MicrophoneProcessingMode, type VoiceIsolatorSnapshot } from "./voice-isolator/types";
@@ -66,8 +67,27 @@ export class MicrophoneInput {
     const target = this.desiredConstraintsMode(attaching) ?? fallback;
     if (!target || this.appliedMode === target) return;
     const constraints = microphoneInputConstraints(target);
-    await this.track.applyConstraints({ ...constraints, ...(this.mono ? { channelCount: 1 } : {}) });
-    this.appliedMode = target;
+    const requested = { ...constraints, ...(this.mono ? { channelCount: { ideal: 1 } } : {}) };
+    try {
+      await this.track.applyConstraints(requested);
+      this.appliedMode = target;
+    } catch (error) {
+      // Live microphone tracks on some devices/drivers reject voiceIsolation or
+      // channelCount updates via applyConstraints; fall back to core AEC/NS/AGC
+      // toggles and never abort Scicom activation if the track rejects updates.
+      const minimal: MediaTrackConstraints = {
+        echoCancellation: constraints.echoCancellation,
+        noiseSuppression: constraints.noiseSuppression,
+        autoGainControl: constraints.autoGainControl,
+      };
+      try {
+        await this.track.applyConstraints(minimal);
+        this.appliedMode = target;
+      } catch (fallbackError) {
+        debugError("audio", "microphone-constraints-failed", fallbackError, { target, initialError: String(error) });
+        console.warn("[voice-isolator] applyConstraints rejected; continuing with existing track constraints", { target, error: fallbackError });
+      }
+    }
   }
 
   private enqueue(work: () => Promise<void>): Promise<void> {
@@ -126,7 +146,11 @@ export class MicrophoneInput {
             if (controller.node) this.source.disconnect(this.gain);
           }
           this.report(snapshot);
-        }).catch(() => fallback({ phase: "fallback", reason: "load-failed", modelId: mode, threads: snapshot.threads }));
+        }).catch(error => {
+          debugError("audio", "voice-isolator-attach-failed", error, { modelId: mode, threads: snapshot.threads });
+          console.warn("[voice-isolator] attach failed:", error);
+          fallback({ phase: "fallback", reason: "load-failed", modelId: mode, threads: snapshot.threads });
+        });
       });
       this.unwatch = subscribeVoiceprint(sample => this.applyVoiceprint(sample?.pcm16 ?? null));
     });

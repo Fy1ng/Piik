@@ -83,7 +83,7 @@ it("uses only AEC for Scicom and keeps legacy browser and stereo-off settings", 
   expect(microphoneInputConstraints("browser")).toEqual({ echoCancellation: true, noiseSuppression: true, autoGainControl: true });
   expect(microphoneInputConstraints("off")).toMatchObject({ echoCancellation: false, voiceIsolation: false, channelCount: { ideal: 2 } });
   for (const mode of ["scicom-c22-int8", "scicom-c10m-int8"] as const) expect(microphoneInputConstraints(mode)).toEqual({
-    echoCancellation: true, noiseSuppression: false, autoGainControl: false, voiceIsolation: false, channelCount: 1,
+    echoCancellation: true, noiseSuppression: false, autoGainControl: false, voiceIsolation: false, channelCount: { ideal: 1 },
   });
 });
 
@@ -292,5 +292,110 @@ it("keeps raw Scicom constraints when recording abort races with mode switch or 
   expect(applied.at(-1)).toEqual({ echoCancellation: true, noiseSuppression: true, autoGainControl: true });
 
   mic.close();
+  vi.doUnmock("../src/client/media/voice-isolator/controller");
+});
+
+it("warms up step sessions without mutating streaming or enrollment state", async () => {
+  const k0ZeroAtCall: boolean[] = [];
+  const step: OrtSession = {
+    outputNames: ["yre", "yim", "key", "value"], release: vi.fn(async () => {}),
+    run: vi.fn(async (input: Record<string, { data: Float32Array }>) => {
+      k0ZeroAtCall.push(input.k0.data.every((value: number) => value === 0));
+      const frames = input.re.data.length / 161;
+      return { yre: tensor(new Float32Array(frames * 161).fill(9)), yim: tensor(new Float32Array(frames * 161).fill(9)),
+        key: tensor(new Float32Array(6 * 4 * frames * 64).fill(9)), value: tensor(new Float32Array(6 * 4 * frames * 64).fill(9)) };
+    }),
+  };
+  const enroll: OrtSession = {
+    outputNames: ["emb"], release: vi.fn(async () => {}),
+    run: vi.fn(async () => ({ emb: tensor(new Float32Array(256).fill(.25)) })),
+  };
+  const config = modelConfigSchema.parse({ win: 320, hop: 160, window: 8, layers: 6, heads: 4, head_dim: 64, rope_base: 10_000,
+    null: Array(256).fill(0), states: [] });
+  const stream = new ScicomStream(ort, config, step, enroll);
+  await stream.warmup(3);
+  expect(step.run).toHaveBeenCalledTimes(3);
+  expect(stream.phase).toBe("enrolling");
+  expect(enroll.run).not.toHaveBeenCalled();
+  // First real push must still see zeroed KV cache (no warmup contamination).
+  await stream.push(new Float32Array(800));
+  expect(k0ZeroAtCall).toEqual([true, true, true, true]);
+  // After a chunk gap, resetContinuity clears KV cache while keeping manual enrollment.
+  await stream.setManualEnrollment(new Float32Array(48_000).fill(.1));
+  stream.resetContinuity();
+  await stream.push(new Float32Array(800));
+  expect(k0ZeroAtCall.at(-1)).toBe(true);
+  expect(stream.phase).toBe("locked-manual");
+  // Concurrent dispose() calls await the same session release promise.
+  let releaseStep!: () => void;
+  vi.mocked(step.release).mockImplementationOnce(() => new Promise<void>(resolve => { releaseStep = resolve; }));
+  let secondDone = false;
+  const first = stream.dispose();
+  const second = stream.dispose().then(() => { secondDone = true; });
+  await Promise.resolve();
+  expect(secondDone).toBe(false);
+  releaseStep();
+  await Promise.all([first, second]);
+  expect(secondDone).toBe(true);
+  expect(step.release).toHaveBeenCalledOnce();
+});
+
+it("keeps Scicom attached when track.applyConstraints rejects with OverconstrainedError", async () => {
+  vi.stubGlobal("indexedDB", undefined);
+  const controllers: Array<{
+    node?: object; report: (s: unknown) => void; connect: ReturnType<typeof vi.fn>; dispose: ReturnType<typeof vi.fn>;
+  }> = [];
+  vi.doMock("../src/client/media/voice-isolator/controller", () => ({
+    loadMicrophoneWorklet: vi.fn(async () => {}),
+    VoiceIsolatorController: class {
+      node?: object;
+      connect = vi.fn(() => { this.node = {}; });
+      dispose = vi.fn();
+      applyVoiceprint = vi.fn();
+      constructor(_ctx: unknown, _modelId: string, _vp: unknown, readonly report: (s: unknown) => void) {
+        controllers.push(this);
+      }
+    },
+  }));
+  const { MicrophoneInput } = await import("../src/client/media/microphone-input");
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+  const applied: MediaTrackConstraints[] = [];
+  const track = Object.assign(new EventTarget(), {
+    onended: null as (() => void) | null,
+    contentHint: "",
+    stop: vi.fn(),
+    applyConstraints: vi.fn(async (c: MediaTrackConstraints) => {
+      applied.push(c);
+      throw new DOMException("Cannot satisfy constraints", "OverconstrainedError");
+    }),
+  });
+  const captured = { getAudioTracks: () => [track], getTracks: () => [track] } as unknown as MediaStream;
+  const outTrack = { contentHint: "", stop: vi.fn() };
+  const node = () => ({ connect: vi.fn(), disconnect: vi.fn() });
+  const context = {
+    currentTime: 0, sampleRate: 48_000,
+    createGain: () => Object.assign(node(), { gain: { value: 1, setTargetAtTime: vi.fn() } }),
+    createAnalyser: () => Object.assign(node(), { fftSize: 256, getFloatTimeDomainData: vi.fn() }),
+    createMediaStreamSource: () => node(),
+    createMediaStreamDestination: () => ({ stream: { getAudioTracks: () => [outTrack], getTracks: () => [outTrack] } }),
+    close: vi.fn(async () => {}),
+  } as unknown as AudioContext;
+
+  const mic = new MicrophoneInput(captured, context, 1, () => {}, { mode: "scicom-c22-int8", mono: true });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  controllers[0]!.report({ phase: "enrolling", modelId: "scicom-c22-int8", threads: 2 });
+  await new Promise(resolve => setTimeout(resolve, 20));
+
+  expect(applied).toEqual([
+    { echoCancellation: true, noiseSuppression: false, autoGainControl: false, voiceIsolation: false, channelCount: { ideal: 1 } },
+    { echoCancellation: true, noiseSuppression: false, autoGainControl: false },
+  ]);
+  expect(controllers[0]!.connect).toHaveBeenCalledOnce();
+  expect(controllers[0]!.dispose).not.toHaveBeenCalled();
+  expect(mic.getDenoiserSnapshot()).toEqual({ phase: "enrolling", modelId: "scicom-c22-int8", threads: 2 });
+
+  mic.close();
+  warn.mockRestore();
   vi.doUnmock("../src/client/media/voice-isolator/controller");
 });

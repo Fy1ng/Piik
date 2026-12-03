@@ -11,6 +11,8 @@ let core: ScicomStream | undefined;
 let port: MessagePort | undefined;
 let down: StreamingResampler;
 let up: StreamingResampler;
+let inputSampleRate = denoiserSampleRate;
+let expectedIndex = 0;
 let modelId: VoiceIsolatorModelAsset["id"];
 let threads: number;
 let closed = false;
@@ -24,8 +26,11 @@ function report(next: VoiceIsolatorSnapshot["phase"], extras?: Partial<VoiceIsol
 }
 
 function enqueue(action: () => void | Promise<void>, reason: "load-failed" | "runtime-overload"): void {
-  serial = serial.then(async () => { if (!closed) await action(); }).catch(() => {
-    if (!closed) report("fallback", { reason });
+  serial = serial.then(async () => { if (!closed) await action(); }).catch(error => {
+    if (!closed) {
+      console.warn("[voice-isolator]", reason, error);
+      report("fallback", { reason });
+    }
     closed = true;
     port?.close();
     void core?.dispose();
@@ -67,6 +72,12 @@ async function applyVoiceprint(voiceprint: Int16Array | null): Promise<void> {
 
 async function processChunk({ index, samples }: AudioChunk): Promise<void> {
   if (!core) return;
+  if (index !== expectedIndex) {
+    core.resetContinuity();
+    down = new StreamingResampler(inputSampleRate, denoiserSampleRate);
+    up = new StreamingResampler(denoiserSampleRate, inputSampleRate);
+  }
+  expectedIndex = index + 1;
   const result = up.process(await core.push(down.process(samples)));
   if (!result.every(Number.isFinite)) throw new Error("Non-finite Scicom audio");
   // Conversion is exact at common Web Audio rates (44.1/48/96 kHz). At a
@@ -79,7 +90,7 @@ async function initialize(request: Extract<WorkerRequest, { type: "initialize" }
   const { model, sampleRate, voiceprint } = request;
   port = request.port;
   modelId = model.id;
-  threads = self.crossOriginIsolated ? Math.min(4, Math.max(2, Math.floor((navigator.hardwareConcurrency || 2) / 2))) : 1;
+  threads = self.crossOriginIsolated ? Math.min(2, Math.max(1, Math.floor((navigator.hardwareConcurrency || 2) / 2))) : 1;
   const scriptUrl = request.ort.baseUrl + request.ort.script;
   let loaded = 0, progress = 0;
   const update = (bytes: number) => {
@@ -108,6 +119,10 @@ async function initialize(request: Extract<WorkerRequest, { type: "initialize" }
     await Promise.allSettled([step?.release(), enrollment?.release()]);
     throw error;
   }
+  await core.warmup(3, () => closed);
+  if (closed) return;
+  inputSampleRate = sampleRate;
+  expectedIndex = 0;
   down = new StreamingResampler(sampleRate, denoiserSampleRate);
   up = new StreamingResampler(denoiserSampleRate, sampleRate);
   if (voiceprint) await applyVoiceprint(voiceprint);

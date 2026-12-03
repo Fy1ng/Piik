@@ -81,7 +81,10 @@ function MicrophoneProcessing({ processingMode: mode, onProcessingMode, micropho
       hint={host ? "hint-microphone-processing" : "hint-voice-microphone-processing"} />
   </div>;
 
-  const status = t(`host.microphone.denoiser.${snapshot.phase}`, { progress: String(snapshot.progress ?? 0) });
+  const statusKey = snapshot.phase === "fallback" && snapshot.reason
+    ? `host.microphone.denoiser.fallback.${snapshot.reason}` as const
+    : `host.microphone.denoiser.${snapshot.phase}` as const;
+  const status = t(statusKey, { progress: String(snapshot.progress ?? 0) });
   const recordingNow = remaining !== undefined;
   return <div className="lr-capture-device lr-microphone-processing">
     <label htmlFor={id}>{vis ? <Glyph name="microphone" size={18} /> : t("host.microphone.denoiser.label")}</label>

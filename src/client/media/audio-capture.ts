@@ -22,7 +22,7 @@ export function audioInputConstraints(voiceProcessing: boolean): BrowserAudioCon
 
 export function microphoneInputConstraints(mode: MicrophoneProcessingMode): BrowserAudioConstraints {
   if (mode === "browser" || mode === "off") return audioInputConstraints(mode === "browser");
-  return { echoCancellation: true, noiseSuppression: false, autoGainControl: false, voiceIsolation: false, channelCount: 1 };
+  return { echoCancellation: true, noiseSuppression: false, autoGainControl: false, voiceIsolation: false, channelCount: { ideal: 1 } };
 }
 
 export function displayMediaOptions(

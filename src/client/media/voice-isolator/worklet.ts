@@ -5,9 +5,11 @@ declare class AudioWorkletProcessor { readonly port: MessagePort }
 declare function registerProcessor(name: string, processor: typeof AudioWorkletProcessor): void;
 
 const chunkSize = Math.round(sampleRate / 20);
-const playoutDelay = Math.round(sampleRate * .09);
+const playoutDelay = Math.round(sampleRate * .15);
 const filterDelay = Math.round(sampleRate * .01) + (sampleRate === 48_000 ? 60 : 0);
 const fade = Math.max(1, Math.round(sampleRate * .003));
+const maxPending = 3;
+const overloadMisses = 20;
 
 class VoiceIsolatorProcessor extends AudioWorkletProcessor {
   private worker?: MessagePort;
@@ -54,7 +56,7 @@ class VoiceIsolatorProcessor extends AudioWorkletProcessor {
       const frame = this.written++;
       this.dry[frame % this.dry.length] = current;
       this.chunk[frame % chunkSize] = current;
-      if ((frame + 1) % chunkSize === 0 && this.worker && this.pending.size < 2) {
+      if ((frame + 1) % chunkSize === 0 && this.worker && this.pending.size < maxPending) {
         const index = Math.floor(frame / chunkSize);
         this.pending.add(index);
         this.worker.postMessage({ index, samples: this.chunk } satisfies AudioChunk, [this.chunk.buffer]);
@@ -67,7 +69,7 @@ class VoiceIsolatorProcessor extends AudioWorkletProcessor {
         this.wet = this.results.get(this.playing);
         this.results.delete(this.playing);
         if (this.wet?.length) { this.started = true; this.missed = 0; }
-        else if (++this.missed === 6) {
+        else if (++this.missed === overloadMisses) {
           this.stop();
           this.port.postMessage({ overload: true });
         }

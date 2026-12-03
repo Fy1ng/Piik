@@ -1,4 +1,5 @@
 import workletUrl from "./worklet?worker&url";
+import { debugError } from "../../lib/debug";
 import { fetchVoiceIsolatorManifest } from "./manifest";
 import type { VoiceIsolatorModelId, VoiceIsolatorSnapshot } from "./types";
 import type { WorkerRequest } from "./worker";
@@ -27,11 +28,14 @@ export class VoiceIsolatorController {
   constructor(private readonly context: AudioContext, private readonly modelId: VoiceIsolatorModelId,
     voiceprint: Int16Array | null, private readonly report: (snapshot: VoiceIsolatorSnapshot) => void) {
     this.voiceprint = voiceprint;
-    void this.start().catch(() => this.fallback("load-failed"));
+    void this.start().catch(error => this.fallback("load-failed", error));
   }
 
-  private fallback(reason: VoiceIsolatorSnapshot["reason"]): void {
-    if (!this.closed) this.report({ phase: "fallback", modelId: this.modelId, reason, threads: this.threads });
+  private fallback(reason: VoiceIsolatorSnapshot["reason"], error?: unknown): void {
+    if (this.closed) return;
+    debugError("audio", "voice-isolator-fallback", error ?? reason, { modelId: this.modelId, reason, threads: this.threads });
+    console.warn("[voice-isolator] fallback:", reason, error ?? "");
+    this.report({ phase: "fallback", modelId: this.modelId, reason, threads: this.threads });
   }
 
   private async start(): Promise<void> {
@@ -54,9 +58,9 @@ export class VoiceIsolatorController {
       this.threads = data.threads;
       this.report(data);
     };
-    const fail = () => this.fallback(this.attached ? "runtime-overload" : "load-failed");
-    worker.onerror = fail;
-    worker.onmessageerror = fail;
+    const fail = (error?: unknown) => this.fallback(this.attached ? "runtime-overload" : "load-failed", error);
+    worker.onerror = error => fail(error);
+    worker.onmessageerror = error => fail(error);
     worker.postMessage({ type: "initialize", ort: manifest.ort, model, sampleRate: this.context.sampleRate,
       port: channel.port2, voiceprint: this.voiceprint } satisfies WorkerRequest, [channel.port2]);
   }
@@ -66,8 +70,8 @@ export class VoiceIsolatorController {
     const node = this.node = new AudioWorkletNode(this.context, "piik-voice-isolator", {
       channelCount: 1, channelCountMode: "explicit", outputChannelCount: [1],
     });
-    node.port.onmessage = ({ data }) => { if (data.overload) this.fallback("runtime-overload"); };
-    node.onprocessorerror = () => this.fallback("runtime-overload");
+    node.port.onmessage = ({ data }) => { if (data.overload) this.fallback("runtime-overload", new Error("AudioWorklet overload")); };
+    node.onprocessorerror = error => this.fallback("runtime-overload", error);
     node.port.postMessage({ port: this.remotePort }, [this.remotePort]);
     this.remotePort = undefined;
     source.connect(node);

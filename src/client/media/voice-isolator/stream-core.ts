@@ -148,6 +148,7 @@ export class ScicomStream {
   private energies: Float32Array | null = null;
   private enrollmentState: "enrolling" | "locked-auto" | "locked-manual" = "enrolling";
   private disposed = false;
+  private disposing?: Promise<void>;
 
   constructor(private readonly ort: OrtRuntime, private readonly config: ModelConfig,
     private readonly stepSession: OrtSession, private readonly enrollSession: OrtSession) {
@@ -178,6 +179,45 @@ export class ScicomStream {
   }
 
   get phase(): typeof this.enrollmentState { return this.enrollmentState; }
+
+  // Warm up ONNX Runtime's WASM thread pool, memory arena, and hot kernels
+  // before the real-time AudioWorklet clock starts, without mutating stream state.
+  async warmup(steps = 3, aborted: () => boolean = () => false): Promise<void> {
+    if (this.disposed || aborted() || steps <= 0) return;
+    const frames = 5;
+    const { inputs } = this.buffers(frames);
+    const stride = this.ringSize + frames;
+    inputs.re.data.fill(0);
+    inputs.im.data.fill(0);
+    inputs.cos.data.fill(1);
+    inputs.sin.data.fill(0);
+    inputs.bias.data.fill(-1e9);
+    for (let frame = 0; frame < frames; frame++) {
+      inputs.bias.data.fill(0, frame * stride + this.ringSize, frame * stride + this.ringSize + frame + 1);
+    }
+    for (let i = 0; i < steps && !this.disposed && !aborted(); i++) {
+      const output = await this.stepSession.run({ ...inputs, ...this.fixed });
+      try {
+        // Discard warmup outputs; fixed states and ring positions stay pristine.
+      } finally {
+        for (const tensor of Object.values(output)) tensor.dispose();
+      }
+    }
+  }
+
+  // Clear short-term STFT/KV/RNN continuity after a dropped chunk gap without
+  // discarding the learned speaker embedding or enrollment progress.
+  resetContinuity(): void {
+    if (this.disposed) return;
+    this.inbuf.fill(0);
+    this.outbuf.fill(0);
+    this.pending.fill(0);
+    this.pendingLength = 0;
+    this.slotPosition.fill(-1);
+    for (const [name, tensor] of Object.entries(this.fixed)) {
+      if (name !== "emb") tensor.data.fill(0);
+    }
+  }
 
   private tensor(data: Float32Array, shape: readonly number[]): FloatTensor {
     return new this.ort.Tensor("float32", data, shape);
@@ -358,13 +398,14 @@ export class ScicomStream {
     }
   }
 
-  async dispose(): Promise<void> {
-    if (this.disposed) return;
+  dispose(): Promise<void> {
+    if (this.disposing) return this.disposing;
     this.disposed = true;
     for (const tensor of Object.values(this.fixed)) tensor.dispose();
     for (const { inputs } of this.scratch.values()) for (const tensor of Object.values(inputs)) tensor.dispose();
     this.scratch.clear();
     this.history = this.energies = null;
-    await Promise.allSettled([this.stepSession.release(), this.enrollSession.release()]);
+    this.disposing = Promise.allSettled([this.stepSession.release(), this.enrollSession.release()]).then(() => undefined);
+    return this.disposing;
   }
 }

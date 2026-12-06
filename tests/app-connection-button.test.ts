@@ -167,6 +167,34 @@ describe("App connection approval", () => {
     expect(page.onConnected).not.toHaveBeenCalled();
     page.cleanup();
   });
+
+  it("does not close a reopened approval popup when an earlier popup's message check returns empty", async () => {
+    const page = mount(false, "idle", false, false, true);
+    const firstPopup = { closed: false, close: vi.fn(() => { firstPopup.closed = true; }) };
+    const secondPopup = { closed: false, close: vi.fn(() => { secondPopup.closed = true; }) };
+    page.window.open.mockReset().mockReturnValueOnce(firstPopup).mockReturnValueOnce(secondPopup);
+    try {
+      await page.openApproval();
+      let resolveOldCheck!: (value: null) => void;
+      page.native.discoverNativeHealth.mockImplementationOnce(() => new Promise(resolve => { resolveOldCheck = resolve; }));
+      page.message({ source: firstPopup });
+      firstPopup.closed = true;
+      await page.connect();
+      expect(page.window.open).toHaveBeenCalledTimes(2);
+      resolveOldCheck(null);
+      await settle();
+      expect(secondPopup.close).not.toHaveBeenCalled();
+      expect(page.pending.current).not.toBeNull();
+      expect(page.polls.size).toBe(1);
+      expect(page.setState).toHaveBeenLastCalledWith("approving");
+      page.native.discoverNativeHealth.mockResolvedValue({ port: controlPort });
+      for (const poll of page.polls.values()) poll();
+      await settle();
+      expect(page.setState).toHaveBeenLastCalledWith("ready");
+      expect(secondPopup.close).toHaveBeenCalledOnce();
+      expect(page.onConnected).toHaveBeenCalledOnce();
+    } finally { page.cleanup(); }
+  });
   it("uses the approved App's build and drops credentials from the update input", async () => {
     const page = mount(true);
     const build = { version: "v2.5.1", revision: "a".repeat(40), packageTarget: "android-universal" };

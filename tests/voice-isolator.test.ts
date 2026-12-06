@@ -399,3 +399,89 @@ it("keeps Scicom attached when track.applyConstraints rejects with Overconstrain
   warn.mockRestore();
   vi.doUnmock("../src/client/media/voice-isolator/controller");
 });
+
+it("cancels queued and in-flight saveVoiceprint transactions when aborted", async () => {
+  vi.resetModules();
+  let stored: unknown;
+  let holdPut = false;
+  let pendingCommit: (() => void) | undefined;
+  let abortedTxCount = 0;
+  const fakeDb = {
+    transaction: () => {
+      let settled = false;
+      const tx: {
+        error?: unknown; oncomplete?: () => void; onabort?: () => void; onerror?: () => void;
+        abort: () => void;
+        objectStore: () => {
+          get: () => { result?: unknown; onsuccess?: () => void };
+          put: (value: unknown) => void;
+          delete: () => void;
+        };
+      } = {
+        abort: () => {
+          if (settled) return;
+          settled = true;
+          abortedTxCount++;
+          tx.error = new DOMException("Aborted", "AbortError");
+          queueMicrotask(() => tx.onabort?.());
+        },
+        objectStore: () => ({
+          get: () => {
+            const req: { result?: unknown; onsuccess?: () => void } = {};
+            queueMicrotask(() => { req.result = stored; req.onsuccess?.(); });
+            return req;
+          },
+          put: (value: unknown) => {
+            const finish = () => {
+              if (settled) return;
+              settled = true;
+              stored = value;
+              tx.oncomplete?.();
+            };
+            if (holdPut) {
+              holdPut = false;
+              pendingCommit = finish;
+            } else queueMicrotask(finish);
+          },
+          delete: () => {
+            queueMicrotask(() => {
+              if (settled) return;
+              settled = true;
+              stored = undefined;
+              tx.oncomplete?.();
+            });
+          },
+        }),
+      };
+      return tx;
+    },
+  };
+  vi.stubGlobal("indexedDB", {
+    open: () => {
+      const req: { result?: unknown; onsuccess?: () => void } = { result: fakeDb };
+      queueMicrotask(() => req.onsuccess?.());
+      return req;
+    },
+  });
+  vi.stubGlobal("BroadcastChannel", undefined);
+
+  const store = await import("../src/client/media/voice-isolator/voiceprint-store");
+  const original = { pcm16: new Int16Array(48_000).fill(111), sampleRate: 16_000 as const, durationMs: 3000, recordedAt: 1 };
+  const cancelledInFlight = { pcm16: new Int16Array(48_000).fill(222), sampleRate: 16_000 as const, durationMs: 3000, recordedAt: 2 };
+  const cancelledQueued = { pcm16: new Int16Array(48_000).fill(333), sampleRate: 16_000 as const, durationMs: 3000, recordedAt: 3 };
+  await store.saveVoiceprint(original);
+
+  holdPut = true;
+  const inFlightController = new AbortController();
+  const queuedController = new AbortController();
+  const inFlightSave = store.saveVoiceprint(cancelledInFlight, inFlightController.signal);
+  const queuedSave = store.saveVoiceprint(cancelledQueued, queuedController.signal);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  queuedController.abort(new DOMException("Cancelled queued", "AbortError"));
+  inFlightController.abort(new DOMException("Cancelled in-flight", "AbortError"));
+  pendingCommit?.();
+  await expect(inFlightSave).rejects.toThrow("Cancelled in-flight");
+  await expect(queuedSave).rejects.toThrow("Cancelled queued");
+  expect(abortedTxCount).toBe(1);
+  expect((await store.loadVoiceprint())?.pcm16[0]).toBe(111);
+});

@@ -87,18 +87,32 @@ export function loadVoiceprint(): Promise<Voiceprint | null> {
     });
 }
 
-function replace(voiceprint: Voiceprint | null): Promise<void> {
+function replace(voiceprint: Voiceprint | null, signal?: AbortSignal): Promise<void> {
   const commit = writes.then(async () => {
+    signal?.throwIfAborted();
     const storage = await database();
+    signal?.throwIfAborted();
     if (storage) {
       await new Promise<void>((resolve, reject) => {
         const transaction = storage.transaction(storeName, "readwrite");
         const store = transaction.objectStore(storeName);
+        const onAbort = () => { try { transaction.abort(); } catch {} };
+        if (signal?.aborted) {
+          onAbort();
+          reject(signal.reason);
+          return;
+        }
+        signal?.addEventListener("abort", onAbort, { once: true });
         if (voiceprint) store.put(voiceprint, key);
         else store.delete(key);
-        transaction.oncomplete = () => resolve();
-        transaction.onabort = transaction.onerror = () =>
-          reject(transaction.error ?? new Error("Voiceprint storage transaction failed"));
+        transaction.oncomplete = () => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        };
+        transaction.onabort = transaction.onerror = () => {
+          signal?.removeEventListener("abort", onAbort);
+          reject(signal?.aborted ? signal.reason : (transaction.error ?? new Error("Voiceprint storage transaction failed")));
+        };
       });
     }
     read = undefined;
@@ -109,9 +123,10 @@ function replace(voiceprint: Voiceprint | null): Promise<void> {
   return commit;
 }
 
-export function saveVoiceprint(voiceprint: Voiceprint): Promise<void> {
+export function saveVoiceprint(voiceprint: Voiceprint, signal?: AbortSignal): Promise<void> {
   if (!valid(voiceprint)) return Promise.reject(new RangeError("Expected three seconds of mono PCM16"));
-  return replace({ ...voiceprint, pcm16: voiceprint.pcm16.slice() });
+  if (signal?.aborted) return Promise.reject(signal.reason);
+  return replace({ ...voiceprint, pcm16: voiceprint.pcm16.slice() }, signal);
 }
 export function clearVoiceprint(): Promise<void> { return replace(null); }
 export function subscribeVoiceprint(listener: (voiceprint: Voiceprint | null) => void): () => void {

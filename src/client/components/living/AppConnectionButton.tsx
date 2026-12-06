@@ -108,7 +108,7 @@ export function AppConnectionButton({ onConnected }: AppConnectionProps) {
     let approvalPoll: number | undefined;
     let waking = false;
     let approval: { url: URL; port: number } | undefined;
-    const verifyApproval = async (reported = false, poll = false) => {
+    const verifyApproval = async (reportedPopup: Window | null = null, poll = false) => {
       if (!approval || approving || signal.aborted) return;
       approving = true;
       const health = await native?.discoverNativeHealth({ signal, port: approval.port, waitForPermission: !manage && !poll }).catch(error => {
@@ -127,13 +127,13 @@ export function AppConnectionButton({ onConnected }: AppConnectionProps) {
         finish("ready");
         activateClient(health.port);
         onConnected?.();
-      } else if (reported) finish("unavailable");
+      } else if (reportedPopup && attempt.popup === reportedPopup) finish("unavailable");
     };
     const onMessage = (event: MessageEvent) => {
       if (!attempt.popup || event.source !== attempt.popup || event.origin !== approval?.url.origin ||
           event.data?.type !== "piik-app-approved" || event.data.site !== window.location.origin) return;
       // A message or browser return asks us to verify App-owned permission.
-      void verifyApproval(true);
+      void verifyApproval(attempt.popup);
     };
     const finish = (result: typeof state, keepPage = false) => {
       window.removeEventListener("message", onMessage);
@@ -198,7 +198,7 @@ export function AppConnectionButton({ onConnected }: AppConnectionProps) {
           if (manage) finish("ready", true);
           else {
             setState("approving");
-            approvalPoll ??= window.setInterval(() => void verifyApproval(false, true), 1200);
+            approvalPoll ??= window.setInterval(() => void verifyApproval(null, true), 1200);
           }
         };
         setAutomaticHint(automatic && !manage);

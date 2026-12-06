@@ -63,7 +63,7 @@ function MicrophoneProcessing({ processingMode: mode, onProcessingMode, micropho
     try {
       const sample = await (microphoneInput ? microphoneInput.captureRawSample(options) : recordStandaloneVoiceprint({ ...options, deviceId }));
       request.signal.throwIfAborted();
-      await saveVoiceprint(sample);
+      await saveVoiceprint(sample, request.signal);
     } catch (error) {
       if (!request.signal.aborted) setIssue(error instanceof SilentVoiceprintError ? "quiet" : "record-failed");
     } finally {

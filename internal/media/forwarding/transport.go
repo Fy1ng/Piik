@@ -128,7 +128,7 @@ func NewTransport(options TransportOptions) (_ *Transport, err error) {
 	})
 	transport.estimator.SetBWEListener(transport)
 	transport.prober = ccutils.NewProber(ccutils.ProberParams{Listener: transport, Logger: log})
-	transport.pacer = newPacedQueue(log, options.Source.maxPackets, options.InitialBitrate)
+	transport.pacer = newPacedQueue(log, options.Source.maxPackets, int(max(int64(options.InitialBitrate), transport.singleLayerRawFloor())))
 	transport.pacer.sender = pacer.NewBase(log, transport.estimator)
 	transport.pacer.SetPacerProbeObserverListener(transport)
 	track, err := sfu.NewDownTrack(sfu.DownTrackParams{

@@ -55,6 +55,8 @@ test("room creation keeps its optional forwarding default and validates the crea
   const forwarding = markup.match(/<details\b[^>]*>.*?<\/details>/g)?.find(section => section.includes('name="relay-capacity"'));
   expect(forwarding?.match(/<summary\b[^>]*>(.*?)<\/summary>/)?.[1]).toContain(say("channel.forwarding.auto"));
   expect(markup).not.toContain('name="audioBitrate"');
+  expect(submitButton(markup)).toHaveLength(1);
+  expect(submitButton(markup)?.[0]).toContain(`form="${markup.match(/<form\b[^>]*\bid="([^"]+)"/)?.[1]}"`);
   try {
     await act(() => root.render(dialog()));
     const submit = Array.from(container.getElementsByTagName("button")).filter(button => button.getAttribute("type") === "submit");

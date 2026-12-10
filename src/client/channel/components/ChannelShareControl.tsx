@@ -423,7 +423,7 @@ export function ChannelShareControl({ channel, roomId, target, title, displayTit
         {target && onExternal && <ChannelAction icon="cast" label={t("screen.obsSettings")} onClick={() => { close(); onExternal(target); }} />}
         {directLimit && <details className="lr-sharing-connection"><DisclosureSummary>{t("host.settings.connection")}</DisclosureSummary>{directLimit}</details>}
       </div>
-        : <SharingSettings id={`${id}-quality`} open={settingsOpen} busy={qualityPending || microphonePending || encodingBusy} connection={directLimit}
+        : settingsOpen && <SharingSettings id={`${id}-quality`} open={settingsOpen} busy={qualityPending || microphonePending || encodingBusy} connection={directLimit}
         presets={<QualityPresets selected={matchingQualityProfileId(quality)} disabled={disabled || busy} busy={qualityPending}
           onSelect={preset => setQuality({ ...QUALITY_PROFILES[preset], maxAudioBitrate: quality.maxAudioBitrate })} />}
         pictureSummary={<PictureSettingsSummary value={screenQuality?.applied ?? quality} />}

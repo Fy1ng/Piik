@@ -1,12 +1,12 @@
-import { useId, useMemo, useState } from "react";
+import { Suspense, lazy, useId, useState } from "react";
 import type { ReleaseUpdateNotice } from "../../lib/release-update";
-import { renderReleaseNotes } from "../../lib/release-notes";
 import { chineseOrEnglish } from "../../locales";
-import { ChannelSettingsDialog } from "../../channel/components/ChannelSettingsDialog";
 import { useCopy, type CopyKey } from "../../ui/copy";
 import { Glyph } from "../../ui/icons";
 import { Tooltip } from "./Tooltip";
 import { Btn } from "./primitives";
+
+const AppReleaseNotes = lazy(() => import("./AppReleaseNotes"));
 
 const labels: Record<ReleaseUpdateNotice["kind"], CopyKey> = {
   "update-available": "client.update.available",
@@ -49,21 +49,6 @@ export function AppReleaseNotice({ update }: { update: ReleaseUpdateNotice }) {
       <span aria-hidden="true"> ↗</span>
     </a>
   </div>
-    {viewedRelease && <AppReleaseNotes update={viewedRelease} onClose={() => setViewedRelease(null)} />}
+    {viewedRelease && <Suspense fallback={null}><AppReleaseNotes update={viewedRelease} onClose={() => setViewedRelease(null)} /></Suspense>}
   </>;
-}
-
-function AppReleaseNotes({ update, onClose }: { update: ReleaseUpdateNotice; onClose(): void }) {
-  const { t } = useCopy();
-  const html = useMemo(() => renderReleaseNotes(update.body ?? ""), [update.body]);
-  return <ChannelSettingsDialog title={t("client.update.notes")} caption={`Piik ${update.version}`}
-    dismissOnBackdrop onClose={onClose}>
-    <div className="c3-settings-panels">
-      {html ? <article className="lr-release-notes" dangerouslySetInnerHTML={{ __html: html }} />
-        : <p>{t("client.update.notesEmpty")}</p>}
-      <p className="lr-release-original"><a href={update.releaseURL} target="_blank" rel="noopener noreferrer">
-        {t("client.update.releasePage")}<span aria-hidden="true"> ↗</span>
-      </a></p>
-    </div>
-  </ChannelSettingsDialog>;
 }

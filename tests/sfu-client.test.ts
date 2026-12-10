@@ -304,6 +304,39 @@ describe("embedded SFU browser transport", () => {
     })]);
   });
 
+  it("restores two-layer simulcast when preserveOriginalQuality is disabled", async () => {
+    const send = vi.fn(() => true);
+    const host = new SfuPublisher({ send, onDisconnected: vi.fn() }, { preserveOriginalQuality: false });
+    cleanups.push(() => host.disconnect());
+    await host.connect(config);
+    expect(await host.activate(stream(new FakeTrack("video")), QUALITY_PROFILES["1080p30"], "h264")).toBe(true);
+    const encodings = FakePc.instances[0]!.transceivers[0]!.sender.getParameters().encodings;
+    expect(encodings).toEqual([
+      expect.objectContaining({ rid: "q", active: true, scaleResolutionDownBy: 2, maxBitrate: 1_250_000 }),
+      expect.objectContaining({ rid: "h", active: true, scaleResolutionDownBy: 1, maxBitrate: 5_000_000 }),
+    ]);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      kind: "description",
+      media: expect.objectContaining({
+        layers: [
+          expect.objectContaining({ rid: "q", width: 960, height: 540 }),
+          expect.objectContaining({ rid: "h", width: 1920, height: 1080 }),
+        ],
+      }),
+    }));
+    const sender = FakePc.instances[0]!.transceivers[0]!.sender;
+    await host.acceptSignal({
+      type: "sfu-signal", revision: 1, publicationGeneration: config.publicationGeneration,
+      connectionId: config.connectionId, kind: "layers", activeCount: 1,
+    });
+    expect(sender.getParameters().encodings.map((encoding) => encoding.active)).toEqual([true, false]);
+    await host.acceptSignal({
+      type: "sfu-signal", revision: 1, publicationGeneration: config.publicationGeneration,
+      connectionId: config.connectionId, kind: "layers", activeCount: 2,
+    });
+    expect(sender.getParameters().encodings.map((encoding) => encoding.active)).toEqual([true, true]);
+  });
+
   it("uses capture dimensions before a generated sender has its first frame", async () => {
     class Generator extends FakeTrack {
       writable = new WritableStream<VideoFrame>();

@@ -350,6 +350,17 @@ func TestVideoOutputGroupCountIsBoundedBeforeProcessStartup(t *testing.T) {
 			t.Fatalf("group count %d reached process startup: %v", groups, err)
 		}
 	}
+	options.SingleLayer = true
+	options.OutputGroups = 1
+	if _, err := StartVideo(t.Context(), "", options); err == nil || err.Error() != "native video target is invalid" {
+		t.Fatalf("single-layer capture with output groups reached process startup: %v", err)
+	}
+	outputs := SingleLayerOutputs(options.Profile)
+	if len(outputs) != 1 || outputs[0] != (OutputProfile{
+		Width: 1280, Height: 720, Framerate: 30, Bitrate: 3_000_000,
+	}) {
+		t.Fatalf("SingleLayerOutputs = %+v", outputs)
+	}
 }
 
 func TestCaptureFailureDebugUsesOnlyFixedFields(t *testing.T) {

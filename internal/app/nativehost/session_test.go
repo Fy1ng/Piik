@@ -1033,3 +1033,98 @@ func TestCaptureProfileFailurePreservesCauseWithoutCredentials(t *testing.T) {
 		t.Fatalf("profile diagnostic changed or leaked: %s", output.String())
 	}
 }
+
+func TestSingleLayerSessionPreservesOriginalLayerAcrossLifecycle(t *testing.T) {
+	t.Setenv("PIIK_NATIVEHOST_PIPE_FIXTURE", "backend")
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeState := func(payload string, profile nativecapture.VideoProfile) string {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(payload), &fields); err != nil {
+			t.Fatal(err)
+		}
+		outputs, err := json.Marshal(nativecapture.SingleLayerOutputs(profile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields["outputs"] = outputs
+		encoded, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(encoded)
+	}
+	var seenMu sync.Mutex
+	var seen []nativecapture.VideoOptions
+	capture := videoCaptureFunc{
+		processCapture: processCapture{executable},
+		video: func(ctx context.Context, options nativecapture.VideoOptions) (CaptureStream, error) {
+			seenMu.Lock()
+			seen = append(seen, options)
+			seenMu.Unlock()
+			t.Setenv("PIIK_CAPTURE_STARTING", makeState(
+				`{"state":"starting","codec":"vp8","adapterIndex":0,"adapterName":"Fixture","adapterIdentity":"0:0","encoderName":"VP8","encoderIdentity":"vp8"}`,
+				options.Profile,
+			))
+			t.Setenv("PIIK_CAPTURE_ACTIVE", makeState(
+				`{"state":"active","codec":"vp8","width":`+strconv.FormatUint(uint64(options.Profile.Width), 10)+
+					`,"height":`+strconv.FormatUint(uint64(options.Profile.Height), 10)+
+					`,"fps":`+strconv.FormatUint(uint64(options.Profile.Framerate), 10)+`}`,
+				options.Profile,
+			))
+			return nativecapture.StartVideo(ctx, executable, options)
+		},
+	}
+	initialProfile := nativecapture.VideoProfile{Width: 1920, Height: 1080, Framerate: 60, Bitrate: 8_000_000, Preference: "balanced"}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	session, err := Start(ctx, Options{
+		ShareID: "single-layer-share",
+		Capture: capture,
+		Video: nativecapture.VideoOptions{
+			Target:      nativecapture.CaptureTarget{Kind: "display", SourceID: "1", Title: "Display 1"},
+			Codec:       "vp8",
+			Profile:     initialProfile,
+			SingleLayer: true,
+		},
+		Profile:      QualityProfile{Video: initialProfile, AudioBitrate: 64_000},
+		EdgeCapacity: 3,
+		BindAddress:  "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = session.Close() }()
+
+	_, media, err := session.PreparePublication("pub_gen_1234", "pub_conn_1234", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(media.Layers) != 1 || media.Layers[0].RID != "" ||
+		media.Layers[0].Width != 1920 || media.Layers[0].Height != 1080 || media.Layers[0].Bitrate != 8_000_000 {
+		t.Fatalf("unexpected single-layer publication media: %+v", media)
+	}
+
+	updatedProfile := nativecapture.VideoProfile{Width: 1280, Height: 720, Framerate: 30, Bitrate: 4_000_000, Preference: "balanced"}
+	if err := session.UpdateProfile(QualityProfile{Video: updatedProfile, AudioBitrate: 64_000}); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.ReplaceSource(nativecapture.VideoOptions{
+		Target: nativecapture.CaptureTarget{Kind: "display", SourceID: "2", Title: "Display 2"},
+	}, false, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	seenMu.Lock()
+	defer seenMu.Unlock()
+	if len(seen) != 3 {
+		t.Fatalf("expected 3 capture starts, got %d", len(seen))
+	}
+	for index, opt := range seen {
+		if !opt.SingleLayer || opt.OutputGroups != 0 {
+			t.Fatalf("capture start %d lost single-layer setting: SingleLayer=%v OutputGroups=%d", index, opt.SingleLayer, opt.OutputGroups)
+		}
+	}
+}

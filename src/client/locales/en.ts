@@ -750,6 +750,8 @@ export const en: Record<CopyKey, string> = {
   "host.advanced.codec.autoHint": "Pick automatically",
   "host.advanced.codec.vp8Hint": "Compatibility first",
   "host.advanced.codec.h264Hint": "Hardware first",
+  "host.advanced.preserveOriginalQuality": "Preserve original quality",
+  "host.advanced.preserveOriginalQualityHint": "Send only the original-resolution layer without falling back to a lower layer; turn off for adaptive simulcast",
 
   "host.details": "Connection details",
   "host.details.show": "Show connection details",

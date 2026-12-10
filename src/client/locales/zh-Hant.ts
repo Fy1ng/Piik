@@ -681,6 +681,8 @@ export const zhHant: Partial<Record<CopyKey, string>> = {
   "host.advanced.codec.auto": "自動",
   "host.advanced.codec.autoHint": "自動選擇",
   "host.advanced.codec.vp8Hint": "相容優先",
+  "host.advanced.preserveOriginalQuality": "保留原畫",
+  "host.advanced.preserveOriginalQualityHint": "只傳送一路原畫清晰度，不自動降級到低清層；關閉後恢復多層自適應",
   "host.details": "連線詳細資訊",
   "host.details.show": "顯示連線詳細資訊",
   "host.details.hide": "隱藏連線詳細資訊",

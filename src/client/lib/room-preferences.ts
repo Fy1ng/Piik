@@ -14,6 +14,7 @@ const stickPosition = z.object({ x: unitCoordinate, y: unitCoordinate });
 const roomPreferencesSchema = z.object({
   pictureFit: z.enum(["contain", "cover", "fill"]).default("contain"),
   pictureRotation: z.union([z.literal(0), z.literal(90), z.literal(180), z.literal(270)]).catch(0).default(0),
+  preserveOriginalQuality: z.boolean().default(true),
   previewAutoPause: z.boolean().default(true),
   screenBufferTargetMs: z.number().min(0).max(MAX_PLAYBACK_BUFFER_TARGET_MS).nullable().default(null),
   routePreference: viewerRoutePreferenceSchema.default("auto"),

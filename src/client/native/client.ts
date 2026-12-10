@@ -90,6 +90,7 @@ export interface NativeShareInput {
   excludeAudio?: NativeCaptureTarget;
   showCaptureBorder?: boolean;
   showCursor?: boolean;
+  preserveOriginalQuality?: boolean;
   adapterIndex: number;
   encoderIndex: number;
   edgeCapacity: number;
@@ -350,7 +351,7 @@ export class NativeClient {
     onRequested?: () => void,
   ): Promise<{ audio: boolean; codec: NativeVideoCodec; sourceAudio?: boolean }> {
     // Older Apps reject unknown command fields.
-    const { showCaptureBorder = false, showCursor, excludeAudio, ...shareInput } = input;
+    const { showCaptureBorder = false, showCursor, excludeAudio, preserveOriginalQuality, ...shareInput } = input;
     this.validateAudioExclusion(excludeAudio);
     const response = await this.request(
       "start-share",
@@ -362,6 +363,8 @@ export class NativeClient {
         ...(this.health.nativeMedia.remoteInput ? { remoteInput: true } : {}),
         ...(this.health.nativeMedia.captureBorderControl ? { showCaptureBorder } : {}),
         ...(this.health.nativeMedia.captureCursorControl && showCursor !== undefined ? { showCursor } : {}),
+        ...(this.health.nativeMedia.preserveOriginalQuality && preserveOriginalQuality !== undefined
+          ? { preserveOriginalQuality } : {}),
         ...(this.health.nativeMedia.sourceCancellation ? { reportSourceCancellation: true } : {}),
         ...(this.health.nativeMedia.captureFailureDetails ? { reportCaptureFailure: true } : {}),
       },

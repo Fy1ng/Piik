@@ -909,3 +909,60 @@ func TestAudioExclusionValidatesScopeWithoutDroppingRequestedPolicy(t *testing.T
 		t.Fatal("legacy capture became dependent on exclusion support")
 	}
 }
+
+func TestStartShareAcceptsPreserveOriginalQualityOption(t *testing.T) {
+	for _, preserve := range []bool{false, true} {
+		var captured nativecapture.VideoOptions
+		var sawVideo bool
+		session := New("", nativecapture.Capabilities{SoftwareVP8: true}, false, nil)
+		session.capture = &stubCapture{video: func(_ context.Context, options nativecapture.VideoOptions) (nativehost.CaptureStream, error) {
+			captured = options
+			sawVideo = true
+			return nil, io.EOF
+		}}
+		t.Cleanup(func() { _ = session.Close() })
+		request := startShareRequest{
+			Version:                 loopback.ProtocolVersion,
+			ID:                      "request_single_layer",
+			Type:                    "start-share",
+			ShareID:                 "share_123456",
+			Source:                  nativecapture.CaptureTarget{Kind: "display", SourceID: "1", Title: "Display"},
+			EdgeCapacity:            2,
+			PreserveOriginalQuality: preserve,
+			Profile: qualitySettings{
+				Resolution:            protocol.QualityResolution{Width: 1920, Height: 1080},
+				MaxFramerate:          60,
+				MaxBitrate:            8_000_000,
+				DegradationPreference: "balanced",
+				MaxAudioBitrate:       128_000,
+			},
+			Codec: "vp8",
+		}
+		payload, err := json.Marshal(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := awaitControlResponse(t, session, payload); err != nil {
+			t.Fatal(err)
+		}
+		if !sawVideo || captured.SingleLayer != preserve {
+			t.Fatalf("preserve=%v: sawVideo=%v captured.SingleLayer=%v", preserve, sawVideo, captured.SingleLayer)
+		}
+	}
+}
+
+type stubCapture struct {
+	video func(context.Context, nativecapture.VideoOptions) (nativehost.CaptureStream, error)
+}
+
+func (capture *stubCapture) Video(ctx context.Context, options nativecapture.VideoOptions) (nativehost.CaptureStream, error) {
+	return capture.video(ctx, options)
+}
+
+func (*stubCapture) Audio(context.Context, nativecapture.CaptureTarget, *nativecapture.CaptureTarget) (nativehost.CaptureStream, error) {
+	return nil, io.EOF
+}
+
+func (*stubCapture) Microphone(context.Context, string) (nativehost.CaptureStream, error) {
+	return nil, io.EOF
+}

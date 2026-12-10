@@ -15,14 +15,15 @@ function storage() {
 
 it("keeps independent room-tool choices across reads without storing private runtime fields", () => {
   const values = storage();
+  expect(readRoomPreferences().preserveOriginalQuality).toBe(true);
   expect(readRoomPreferences().previewAutoPause).toBe(true);
   expect(readRoomPreferences().remoteTouchMode).toBe("direct");
   expect(readRoomPreferences().virtualSticksEnabled).toBe(true);
   expect(readRoomPreferences().touchOnlySticks).toBe(false);
-  saveRoomPreferences({ pictureFit: "cover", pictureRotation: 270, previewAutoPause: false, routePreference: "p2p", keyboardPage: "text", combineKeys: true });
+  saveRoomPreferences({ pictureFit: "cover", pictureRotation: 270, preserveOriginalQuality: false, previewAutoPause: false, routePreference: "p2p", keyboardPage: "text", combineKeys: true });
   saveRoomPreferences({ remoteControlMode: "password", remoteReleaseKey: 9, remoteStopKey: 8, remoteTouchMode: "trackpad", virtualSticksEnabled: false, touchOnlySticks: true,
     voiceListeningVolume: 1.5, voiceInput: { deviceId: "", volume: 2, voiceProcessing: true } });
-  expect(readRoomPreferences()).toMatchObject({ pictureFit: "cover", pictureRotation: 270, previewAutoPause: false, routePreference: "p2p", keyboardPage: "text",
+  expect(readRoomPreferences()).toMatchObject({ pictureFit: "cover", pictureRotation: 270, preserveOriginalQuality: false, previewAutoPause: false, routePreference: "p2p", keyboardPage: "text",
     combineKeys: true, remoteControlMode: "password", remoteReleaseKey: 9, remoteStopKey: 8, remoteTouchMode: "trackpad", virtualSticksEnabled: false, touchOnlySticks: true,
     voiceListeningVolume: 1.5, voiceInput: { deviceId: "", volume: 2, voiceProcessing: true } });
 

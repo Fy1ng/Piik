@@ -765,6 +765,7 @@ func discoverNativeMedia(ctx context.Context, configuredPath string) nativeRunti
 			ReceiverReuse:                true,
 			MaxRelayChildren:             mediaedge.MaxRelayChildren,
 			Video:                        summary.Video,
+			PreserveOriginalQuality:      summary.Video,
 			CaptureCursorControl:         summary.CaptureCursorControl,
 			CaptureBorderControl:         summary.CaptureBorderControl,
 			Microphone:                   summary.Microphone,

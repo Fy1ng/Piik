@@ -681,6 +681,8 @@ export const ko: Partial<Record<CopyKey, string>> = {
   "host.advanced.codec.auto": "자동",
   "host.advanced.codec.autoHint": "자동 선택",
   "host.advanced.codec.vp8Hint": "호환성 우선",
+  "host.advanced.preserveOriginalQuality": "원본 화질 유지",
+  "host.advanced.preserveOriginalQualityHint": "원본 해상도 단일 레이어만 전송하며 저해상도로 자동 전환하지 않아요. 끄면 다중 레이어 자동 조절로 돌아가요",
   "host.details": "연결 정보",
   "host.details.show": "연결 정보 표시",
   "host.details.hide": "연결 정보 숨기기",

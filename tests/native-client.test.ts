@@ -881,6 +881,52 @@ describe("native App private wire", () => {
     } finally { client.close(); }
   });
 
+  it.each([false, true])("gates preserveOriginalQuality on App capability (%s)", async (supported) => {
+    const requests: Record<string, unknown>[] = [];
+    class Socket extends EventTarget {
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      readyState = Socket.OPEN;
+      protocol = `piik-client-v10.${health.instanceToken}`;
+      constructor() { super(); queueMicrotask(() => this.dispatchEvent(new Event("open"))); }
+      close() { this.readyState = Socket.CLOSING; }
+      send(payload: string) {
+        const request = JSON.parse(payload) as Record<string, unknown>;
+        requests.push(request);
+        const type = request.type === "hello" ? "ready" : "share-started";
+        const extra = request.type === "start-share" ? { shareId: request.shareId, audio: false, codec: "vp8" } : {};
+        queueMicrotask(() => this.dispatchEvent(new MessageEvent("message", {
+          data: JSON.stringify({ version: 10, id: request.id, type, ...extra }),
+        })));
+      }
+    }
+    vi.stubGlobal("WebSocket", Socket);
+    vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("https://piik.example/") });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      ...health,
+      nativeMedia: { ...health.nativeMedia, ...(supported ? { preserveOriginalQuality: true } : {}) },
+    }))));
+    const client = (await NativeClient.connect())!;
+    const input = {
+      shareId: "share_123456",
+      source: { kind: "display" as const, sourceId: "1", title: "Display" },
+      audio: false,
+      adapterIndex: 0,
+      encoderIndex: 0,
+      edgeCapacity: 1,
+      profile: DEFAULT_QUALITY_SETTINGS,
+      codec: "vp8" as const,
+    };
+    try {
+      for (const preserveOriginalQuality of [true, false]) {
+        await client.startShare({ ...input, preserveOriginalQuality });
+        const sent = requests.at(-1)!;
+        if (supported) expect(sent.preserveOriginalQuality).toBe(preserveOriginalQuality);
+        else expect(sent).not.toHaveProperty("preserveOriginalQuality");
+      }
+    } finally { client.close(); }
+  });
+
   it.each([
     { microphone: false, shareVolume: false },
     { microphone: true, shareVolume: true },

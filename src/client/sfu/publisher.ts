@@ -43,6 +43,10 @@ interface PublisherEvents {
   onStats?: (metrics: ConnectionMetrics | null) => void;
 }
 
+export interface SfuPublisherOptions {
+  preserveOriginalQuality?: boolean;
+}
+
 export type SfuPublisherFailureStage =
   | "connect"
   | "source"
@@ -79,7 +83,14 @@ export class SfuPublisher {
   private statsInFlight: typeof this.stats | null = null;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
 
-  constructor(private readonly events: PublisherEvents) {}
+  private readonly preserveOriginalQuality: boolean;
+
+  constructor(
+    private readonly events: PublisherEvents,
+    options?: SfuPublisherOptions,
+  ) {
+    this.preserveOriginalQuality = options?.preserveOriginalQuality ?? true;
+  }
 
   async connect(config: SfuConnectionConfig): Promise<boolean> {
     if (this.peer || this.closed)
@@ -168,7 +179,16 @@ export class SfuPublisher {
         this.sourceVideo = sourceVideo;
         this.audio = this.ownTrack(stream.getAudioTracks()[0]?.clone() ?? null);
         this.setPaused(this.paused);
-        this.layerCount = 1;
+        if (this.preserveOriginalQuality) {
+          this.layerCount = 1;
+        } else {
+          const dimensions = senderCaptureTrack(video).getSettings();
+          this.layerCount =
+            Math.max(dimensions.width ?? 0, dimensions.height ?? 0) >= 480
+              ? 2
+              : 1;
+        }
+        this.activeCount = this.layerCount;
         const videoTransceiver = peer.pc.addTransceiver(video, {
           direction: "sendonly",
           streams: [stream],

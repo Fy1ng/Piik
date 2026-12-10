@@ -50,6 +50,7 @@ export const nativeHealthSchema = nativeDiscoveryIdentitySchema.extend({
       remoteStopShortcut: z.boolean().optional(),
       remoteCoPlay: z.boolean().optional(),
       video: z.boolean().default(false),
+      preserveOriginalQuality: z.boolean().optional(),
       processAudio: z.boolean().default(false),
       systemAudio: z.boolean().default(false),
       processAudioExclusion: z.boolean().default(false),

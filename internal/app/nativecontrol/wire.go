@@ -52,6 +52,7 @@ type startShareRequest struct {
 	ExcludeAudio             *nativecapture.CaptureTarget `json:"excludeAudio,omitempty"`
 	ShowCursor               *bool                        `json:"showCursor,omitempty"`
 	ShowCaptureBorder        bool                         `json:"showCaptureBorder,omitempty"`
+	PreserveOriginalQuality  bool                         `json:"preserveOriginalQuality,omitempty"`
 	AdapterIndex             uint32                       `json:"adapterIndex"`
 	EncoderIndex             uint32                       `json:"encoderIndex"`
 	EdgeCapacity             int                          `json:"edgeCapacity"`

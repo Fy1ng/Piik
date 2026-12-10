@@ -89,6 +89,7 @@ type VideoOptions struct {
 	Profile           VideoProfile
 	RestoreToken      string
 	OutputGroups      int
+	SingleLayer       bool
 	HideCursor        bool
 	ShowCaptureBorder bool
 }
@@ -120,6 +121,17 @@ type OutputProfile struct {
 func (profile OutputProfile) Valid() bool {
 	return ValidVideoFormat(profile.Width, profile.Height, profile.Framerate) &&
 		profile.Bitrate >= minOutputBitrate && profile.Bitrate <= MaxVideoBitrate
+}
+
+// SingleLayerOutputs keeps only the original resolution output when
+// original-quality preservation disables multi-layer simulcast.
+func SingleLayerOutputs(profile VideoProfile) []OutputProfile {
+	return []OutputProfile{{
+		Width:     profile.Width,
+		Height:    profile.Height,
+		Framerate: profile.Framerate,
+		Bitrate:   profile.Bitrate,
+	}}
 }
 
 // ScreenShareOutputs follows LiveKit 2.22.1's screen-share simulcast construction,
@@ -275,6 +287,7 @@ func StartVideo(parent context.Context, executable string, options VideoOptions)
 	if !options.Target.Valid() || !options.Profile.Valid() ||
 		(options.Codec != "auto" && options.Codec != "h264" && options.Codec != "vp8") ||
 		options.OutputGroups < 0 || options.OutputGroups > MaxOutputGroups ||
+		(options.SingleLayer && options.OutputGroups != 0) ||
 		len(options.RestoreToken) > 4096 || !utf8.ValidString(options.RestoreToken) ||
 		strings.ContainsRune(options.RestoreToken, 0) {
 		return nil, errors.New("native video target is invalid")
@@ -310,9 +323,14 @@ func StartVideo(parent context.Context, executable string, options VideoOptions)
 		options.Codec,
 		"--protocol-v7",
 	}
-	outputs := ScreenShareOutputs(options.Profile)
-	for range options.OutputGroups {
-		outputs = append(outputs, outputs[0])
+	var outputs []OutputProfile
+	if options.SingleLayer {
+		outputs = SingleLayerOutputs(options.Profile)
+	} else {
+		outputs = ScreenShareOutputs(options.Profile)
+		for range options.OutputGroups {
+			outputs = append(outputs, outputs[0])
+		}
 	}
 	arguments, err := appendOutputArguments(arguments, outputs)
 	if err != nil {
@@ -330,7 +348,9 @@ func StartVideo(parent context.Context, executable string, options VideoOptions)
 	}
 	stream.outputs = outputs
 	stream.remoteInput = options.RemoteInput
-	stream.active[0], stream.active[1] = true, true
+	for index := range min(2, len(outputs)) {
+		stream.active[index] = true
+	}
 	return stream, nil
 }
 

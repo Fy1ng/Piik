@@ -681,6 +681,8 @@ export const ja: Partial<Record<CopyKey, string>> = {
   "host.advanced.codec.auto": "自動",
   "host.advanced.codec.autoHint": "自動で選択",
   "host.advanced.codec.vp8Hint": "互換性を優先",
+  "host.advanced.preserveOriginalQuality": "オリジナル画質を維持",
+  "host.advanced.preserveOriginalQualityHint": "元の解像度の1レイヤーのみを送信し、低解像度へ自動切り替えしません。オフにすると複数レイヤーの自動調整に戻ります",
   "host.details": "接続の詳細",
   "host.details.show": "接続の詳細を表示",
   "host.details.hide": "接続の詳細を非表示",

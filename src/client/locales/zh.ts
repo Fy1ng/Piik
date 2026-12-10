@@ -750,6 +750,8 @@ export const zh = {
   "host.advanced.codec.autoHint": "自动选择",
   "host.advanced.codec.vp8Hint": "兼容优先",
   "host.advanced.codec.h264Hint": "硬件优先",
+  "host.advanced.preserveOriginalQuality": "保留原画",
+  "host.advanced.preserveOriginalQualityHint": "只发送一路原画清晰度，不自动降级到低清层；关闭后恢复多层自适应",
 
   "host.details": "连接详情",
   "host.details.show": "显示连接详情",

@@ -585,6 +585,11 @@ export function HostPage({
   const [changingQuality, setChangingQuality] = useState(false);
   const [sharingPaused, setSharingPaused] = useState(false);
   const [previewAutoPause, setPreviewAutoPause] = useState(() => readRoomPreferences().previewAutoPause);
+  const [preserveOriginalQuality, setPreserveOriginalQuality] = useState(
+    () => readRoomPreferences().preserveOriginalQuality,
+  );
+  const preserveOriginalQualityRef = useRef(preserveOriginalQuality);
+  preserveOriginalQualityRef.current = preserveOriginalQuality;
   const [theaterMode, setTheaterMode] = useTheaterMode();
   const [pictureFit, setPictureFit] = useState<VideoFit>(() => readRoomPreferences().pictureFit);
   const [pictureRotation, setPictureRotation] = useState(() => readRoomPreferences().pictureRotation);
@@ -884,7 +889,9 @@ export function HostPage({
           if (!client || !shareId || !ice) throw new Error("Native publication source is unavailable");
           return new NativeSfuPublisher(client, shareId, ice, events);
         }
-        return new SfuPublisher(events);
+        return new SfuPublisher(events, {
+          preserveOriginalQuality: preserveOriginalQualityRef.current,
+        });
       },
       reconcileChildren: (assignment, revision) => {
         if (
@@ -1453,6 +1460,7 @@ export function HostPage({
         excludeAudio: audio ? excludeAudio : undefined,
         showCaptureBorder,
         showCursor,
+        preserveOriginalQuality: preserveOriginalQualityRef.current,
         adapterIndex: path.adapterIndex,
         encoderIndex: path.encoderIndex,
         edgeCapacity: nativeRelayCapacity(MAX_VIEWERS_PER_ROOM_LIMIT, client.health),
@@ -1869,6 +1877,15 @@ export function HostPage({
     }
     const next = { ...advancedQualityRef.current, maxAudioBitrate };
     void changeQuality(next);
+  }
+
+  function changePreserveOriginalQuality(enabled: boolean): void {
+    if (phase === "starting" || phase === "live") {
+      return;
+    }
+    preserveOriginalQualityRef.current = enabled;
+    setPreserveOriginalQuality(enabled);
+    saveRoomPreferences({ preserveOriginalQuality: enabled });
   }
 
   function changeVideoCodecMode(mode: BrowserVideoCodecMode): void {
@@ -4358,6 +4375,16 @@ export function HostPage({
                     </Chip>
                   ))}
                 </div>
+              </div>
+              <div className="lr-door-group">
+                <SwitchItem
+                  checked={preserveOriginalQuality}
+                  disabled={phase === "starting" || phase === "live"}
+                  onChange={changePreserveOriginalQuality}
+                  label={t("host.advanced.preserveOriginalQuality")}
+                  note={t("host.advanced.preserveOriginalQualityHint")}
+                  hint="hint-prefer-resolution"
+                />
               </div>
             </>}
             audio={<>

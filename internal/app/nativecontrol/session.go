@@ -214,7 +214,8 @@ func (session *Session) Handle(ctx context.Context, payload []byte) (result any,
 		}
 		slog.Debug("piik-client", "event", "native-profile-requested", "requestId", envelope.ID,
 			"share", diagnostics.ID(request.ShareID), "profile", nativeQualityProfile(request.Profile), "codec", request.Codec, "audio", request.Audio,
-			"sourceKind", request.Source.Kind, "adapterIndex", request.AdapterIndex, "encoderIndex", request.EncoderIndex)
+			"sourceKind", request.Source.Kind, "adapterIndex", request.AdapterIndex, "encoderIndex", request.EncoderIndex,
+			"singleLayer", request.PreserveOriginalQuality)
 		envelope.reportSourceCancellation = request.ReportSourceCancellation
 		result = session.beginShare(ctx, envelope, request, complete)
 		asynchronous = result == nil
@@ -729,6 +730,7 @@ func (session *Session) startShare(
 			AdapterIndex:      request.AdapterIndex,
 			EncoderIndex:      request.EncoderIndex,
 			Profile:           profile.Video,
+			SingleLayer:       request.PreserveOriginalQuality,
 		},
 		MicrophoneMixing: request.MicrophoneMixing,
 		ExcludeAudio:     request.ExcludeAudio,

@@ -137,7 +137,7 @@ func Start(parent context.Context, options Options) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	options.Video.OutputGroups = min(options.EdgeCapacity, nativecapture.MaxOutputGroups)
+	options.Video.OutputGroups = videoOutputGroups(options.Video.SingleLayer, options.EdgeCapacity)
 	capture := options.Capture
 	if capture == nil {
 		capture = processCapture{options.CaptureProcess}
@@ -533,7 +533,8 @@ func (session *Session) ReplaceSource(
 	options.Codec = session.videoOptions.Codec
 	options.AdapterIndex = session.videoOptions.AdapterIndex
 	options.EncoderIndex = session.videoOptions.EncoderIndex
-	options.OutputGroups = min(session.edgeCapacity, nativecapture.MaxOutputGroups)
+	options.SingleLayer = session.videoOptions.SingleLayer
+	options.OutputGroups = videoOutputGroups(options.SingleLayer, session.edgeCapacity)
 	hasAudio := session.audioSource != nil && session.audioStream != nil
 	currentTarget := session.videoOptions.Target
 	audioOnly := options.Target.Kind != "picker" &&
@@ -734,7 +735,7 @@ func (session *Session) prepareVideo(
 	if err := ctx.Err(); err != nil {
 		return nil, CaptureState{}, err
 	}
-	options.OutputGroups = min(session.edgeCapacity, nativecapture.MaxOutputGroups)
+	options.OutputGroups = videoOutputGroups(options.SingleLayer, session.edgeCapacity)
 	// Preparation can be cancelled independently. Installed capture always lives
 	// with the share; cancelling a permission request must not kill its process.
 	replacement, err := session.capture.Video(
@@ -1301,6 +1302,13 @@ func (session *Session) currentStream() CaptureStream {
 		return nil
 	}
 	return session.stream
+}
+
+func videoOutputGroups(singleLayer bool, edgeCapacity int) int {
+	if singleLayer {
+		return 0
+	}
+	return min(edgeCapacity, nativecapture.MaxOutputGroups)
 }
 
 func captureProfileFailure(ctx context.Context, profile nativecapture.VideoProfile, stage string, err error) error {

@@ -842,6 +842,16 @@ describe("embedded SFU browser transport", () => {
     expect(onDisconnected).toHaveBeenCalledOnce();
   });
 
+  it("forwards local TCP candidates to the SFU signaling peer", async () => {
+    const { pc, send } = await publisher();
+    send.mockClear();
+    const value = { candidate: "candidate:1 1 tcp 1671430143 127.0.0.1 9 typ host tcptype active" };
+    pc.onicecandidate?.({ candidate: { ...value, protocol: "tcp", toJSON: () => value } });
+    expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "candidate", candidate: value }),
+    );
+  });
+
   it("changes audio ceilings without touching video capture or sender parameters", async () => {
     const { publisher: host, pc, video } = await publisher();
     const constraints = video.clones[0]!.applyConstraints.mock.calls.length;

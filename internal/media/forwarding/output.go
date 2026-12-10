@@ -15,6 +15,38 @@ import (
 	"github.com/pion/webrtc/v4"
 )
 
+const (
+	// Hysteresis bounds for pre-SRTP TCP congestion frame dropping.
+	tcpCongestionHighWater int64 = 128 * 1024
+	tcpCongestionLowWater  int64 = 32 * 1024
+)
+
+type congestionLayerState struct {
+	hasFrame      bool
+	timestamp     uint32
+	frameDropping bool
+	droppedTS     [8]uint32
+	droppedCount  int
+	droppedNext   int
+}
+
+func (s *congestionLayerState) recordDropped(ts uint32) {
+	s.droppedTS[s.droppedNext] = ts
+	s.droppedNext = (s.droppedNext + 1) % len(s.droppedTS)
+	if s.droppedCount < len(s.droppedTS) {
+		s.droppedCount++
+	}
+}
+
+func (s *congestionLayerState) wasDropped(ts uint32) bool {
+	for i := range s.droppedCount {
+		if s.droppedTS[i] == ts {
+			return true
+		}
+	}
+	return false
+}
+
 // Output owns allocation for one video stream on one child connection. Its
 // physical owner closes it; budget changes and upstream events do not create
 // another scheduler. Do not attach a StreamAllocator to the same DownTrack.
@@ -29,8 +61,14 @@ type Output struct {
 	closed           bool
 	feedbackObserved func() bool
 	congestionState  func() bwe.CongestionState
+	congestionProbe  func() (int64, bool)
 	onActivity       func()
 	onDemandChanged  func()
+
+	// Per-layer frame-boundary congestion drop state (guarded by writeMu).
+	layerFrames              [4]congestionLayerState
+	congestionDropping       bool
+	congestionDroppedPackets atomic.Uint64
 }
 
 // Snapshot is read by the parent at its input-frame boundary. Current means
@@ -258,6 +296,12 @@ func (output *Output) writeRTP(packet *buffer.ExtPacket, layer int32, receiver s
 	if closed {
 		return 0
 	}
+	if output.congestionProbe != nil {
+		if output.shouldDropCongestedFrameLocked(packet, layer) {
+			output.congestionDroppedPackets.Add(1)
+			return 0
+		}
+	}
 	// DownTrack listeners may read State; never hold its mutex during callbacks.
 	written := output.DownTrack.WriteRTP(packet, layer)
 	if written > 0 && packet.Packet.Marker {
@@ -377,6 +421,7 @@ func (output *Output) replaceReceiver(receiver *outputReceiver) error {
 	// logical layer SSRCs. Restart clears those references; Resync does not.
 	output.DownTrack.ReceiverRestart(output.Receiver())
 	output.DownTrack.SetReceiver(receiver)
+	output.resetCongestionFrameLocked()
 	output.mu.Lock()
 	output.current = -1
 	output.hasAllocation = false
@@ -407,6 +452,7 @@ func (output *Output) Resync() {
 	output.writeMu.Lock()
 	defer output.writeMu.Unlock()
 	output.DownTrack.Resync()
+	output.resetCongestionFrameLocked()
 	output.mu.Lock()
 	output.current = -1
 	output.hasAllocation = false
@@ -421,6 +467,7 @@ func (output *Output) ReceiverRestart(receiver sfu.TrackReceiver) {
 
 func (output *Output) receiverRestartLocked(receiver sfu.TrackReceiver) {
 	output.DownTrack.ReceiverRestart(receiver)
+	output.resetCongestionFrameLocked()
 	output.mu.Lock()
 	output.current = -1
 	// ReceiverBase updates availability after forwarding a new input. Arm the
@@ -479,4 +526,58 @@ func (output *Output) notifyDemand() {
 	if output.onDemandChanged != nil {
 		output.onDemandChanged()
 	}
+}
+
+func (output *Output) resetCongestionFrameLocked() {
+	output.layerFrames = [4]congestionLayerState{}
+	output.congestionDropping = false
+}
+
+// shouldDropCongestedFrameLocked makes drop/resume decisions strictly on per-layer
+// video frame boundaries so interleaved layers or mid-frame spikes never truncate
+// an already-admitted frame. On congestion recovery, DownTrack.Resync resets
+// RTP/codec offsets (avoiding sequence gaps and NACK storms) and requests a fresh
+// keyframe via PLI without pausing Output demand.
+func (output *Output) shouldDropCongestedFrameLocked(packet *buffer.ExtPacket, layer int32) bool {
+	slot := int(layer)
+	if slot < 0 || slot >= len(output.layerFrames) {
+		slot = 0
+	}
+	state := &output.layerFrames[slot]
+	ts := packet.Packet.Timestamp
+	if state.hasFrame && int32(ts-state.timestamp) < 0 {
+		// Late/repaired packet belonging to an earlier frame on this layer:
+		// drop only if that specific frame timestamp was itself dropped, never
+		// truncating an earlier already-admitted frame.
+		return state.wasDropped(ts)
+	}
+	newFrame := !state.hasFrame || ts != state.timestamp
+	if newFrame {
+		state.hasFrame = true
+		state.timestamp = ts
+		queued, active := output.congestionProbe()
+		if !output.congestionDropping {
+			if active && queued >= tcpCongestionHighWater {
+				output.congestionDropping = true
+				state.frameDropping = true
+			} else {
+				state.frameDropping = false
+			}
+		} else if !active || queued <= tcpCongestionLowWater {
+			output.congestionDropping = false
+			state.frameDropping = false
+			output.DownTrack.Resync()
+		} else {
+			state.frameDropping = true
+		}
+		if state.frameDropping {
+			state.recordDropped(ts)
+		}
+	}
+	return state.frameDropping
+}
+
+// CongestionDroppedPackets reports video packets dropped before SRTP due to TCP backpressure.
+func (output *Output) CongestionDroppedPackets() uint64 {
+	return output.congestionDroppedPackets.Load()
 }

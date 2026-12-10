@@ -82,7 +82,7 @@ func (engine *Engine) NewPublication(source *Source, options EdgeOptions) (*Publ
 		audio = options.Audio.track
 	}
 	transport, err := forwarding.NewPublication(forwarding.TransportOptions{
-		Source: source.media.Source, Settings: socket.settings(), ConnectionID: options.ConnectionID,
+		Source: source.media.Source, Settings: socket.settingsWithTCP(), ConnectionID: options.ConnectionID,
 		InitialBitrate: engine.initialBitrate, Audio: audio,
 	})
 	if err != nil {

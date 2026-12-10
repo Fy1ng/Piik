@@ -41,7 +41,7 @@ export class SfuPeer {
     this.releaseDebug = observeDebugConnection(this.pc, { connectionId: config.connectionId,
       publicationGeneration: config.publicationGeneration, role: "sfu" });
     this.pc.onicecandidate = ({ candidate }) => {
-      if (this.closed || !candidate || candidate.protocol === "tcp") return;
+      if (this.closed || !candidate) return;
       const value = { ...candidate.toJSON(), candidate: candidate.candidate };
       if (this.localCandidates.length >= 64) return;
       this.localCandidates.push(value);

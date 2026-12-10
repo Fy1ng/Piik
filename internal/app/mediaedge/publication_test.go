@@ -2,6 +2,7 @@ package mediaedge
 
 import (
 	"errors"
+	"net"
 	"testing"
 	"time"
 
@@ -385,4 +386,98 @@ func TestPublicationZeroRemainingBudgetDoesNotRestoreCeiling(t *testing.T) {
 		time.Sleep(time.Until(start.Add(time.Duration(frame+1) * period)))
 	}
 	t.Fatal("fixture did not produce an exhausted residual allocation")
+}
+
+func TestPublicationConnectsToPassiveTCPSFU(t *testing.T) {
+	engine, err := NewEngine(EngineOptions{BindAddress: "127.0.0.1:0", IncludeLoopback: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = engine.Close() })
+	source, err := engine.NewSource("vp8", 2, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = source.Close() })
+	if err = source.SetFormat(0, 8, 8); err != nil {
+		t.Fatal(err)
+	}
+	if err = source.ConfigureOutputs([]uint32{300_000}); err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tcpMux, err := forwarding.NewTCPMux(forwarding.TCPMuxParams{Listener: ln})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tcpMux.Close() })
+
+	srvMedia := &webrtc.MediaEngine{}
+	if err = srvMedia.RegisterDefaultCodecs(); err != nil {
+		t.Fatal(err)
+	}
+	srvReg := &interceptor.Registry{}
+	if err = webrtc.RegisterDefaultInterceptors(srvMedia, srvReg); err != nil {
+		t.Fatal(err)
+	}
+	srvSettings := webrtc.SettingEngine{}
+	srvSettings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeTCP4})
+	srvSettings.SetICETCPMux(tcpMux)
+	srvSettings.SetIncludeLoopbackCandidate(true)
+	receiver, err := webrtc.NewAPI(
+		webrtc.WithMediaEngine(srvMedia),
+		webrtc.WithInterceptorRegistry(srvReg),
+		webrtc.WithSettingEngine(srvSettings),
+	).NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = receiver.Close() })
+
+	packets := make(chan *rtp.Packet, 8)
+	receiver.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		for {
+			pkt, _, readErr := track.ReadRTP()
+			if readErr != nil {
+				return
+			}
+			select {
+			case packets <- pkt:
+			default:
+			}
+		}
+	})
+
+	publication, err := engine.NewPublication(source, EdgeOptions{ConnectionID: "tcp-pub"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = publication.Close() })
+	connectEdgeToReceiver(t, &publication.signaling, receiver)
+
+	if err = publication.transport.SetConnected(); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 10 {
+		pts := time.Duration(i) * (time.Second / 30)
+		if _, err = source.BeginFrame(pts); err != nil {
+			t.Fatal(err)
+		}
+		if err = source.WriteVideo(0, encoded.Frame{Data: sfu.VP8KeyFrame8x8, PTS: pts, Duration: time.Second / 30, Recovery: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case <-packets:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no RTP arrived from native Publication over passive ICE-TCP")
+	}
+	pair, err := publication.signaling.connection.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
+	if err != nil || pair == nil || pair.Local.Protocol != webrtc.ICEProtocolTCP || pair.Remote.Protocol != webrtc.ICEProtocolTCP {
+		t.Fatalf("expected TCP candidate pair, got %v (err=%v)", pair, err)
+	}
 }

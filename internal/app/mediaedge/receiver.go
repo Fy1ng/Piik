@@ -89,7 +89,7 @@ func (engine *Engine) NewReceiver(options ReceiverOptions) (_ *Receiver, _ webrt
 	if socket.portMapping != nil {
 		prepareMapping = socket.portMapping.Prepare
 	}
-	connection, err := socket.newPeerConnection()
+	connection, err := socket.newTCPPeerConnection()
 	if err != nil {
 		return nil, webrtc.SessionDescription{}, err
 	}

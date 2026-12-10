@@ -89,11 +89,32 @@ func (socket *iceSocket) settings() webrtc.SettingEngine {
 	return settings
 }
 
+// settingsWithTCP enables active ICE-TCP dialing for SFU endpoints while
+// leaving ordinary P2P sender edges UDP-only.
+func (socket *iceSocket) settingsWithTCP() webrtc.SettingEngine {
+	settings := socket.settings()
+	settings.SetNetworkTypes([]webrtc.NetworkType{
+		webrtc.NetworkTypeUDP4,
+		webrtc.NetworkTypeUDP6,
+		webrtc.NetworkTypeTCP4,
+		webrtc.NetworkTypeTCP6,
+	})
+	return settings
+}
+
 func (socket *iceSocket) newPeerConnection() (*webrtc.PeerConnection, error) {
+	return socket.newPeerConnectionWithSettings(socket.settings())
+}
+
+func (socket *iceSocket) newTCPPeerConnection() (*webrtc.PeerConnection, error) {
+	return socket.newPeerConnectionWithSettings(socket.settingsWithTCP())
+}
+
+func (socket *iceSocket) newPeerConnectionWithSettings(settings webrtc.SettingEngine) (*webrtc.PeerConnection, error) {
 	return webrtc.NewAPI(
 		webrtc.WithMediaEngine(socket.engine.media),
 		webrtc.WithInterceptorRegistry(socket.engine.interceptors),
-		webrtc.WithSettingEngine(socket.settings()),
+		webrtc.WithSettingEngine(settings),
 	).NewPeerConnection(webrtc.Configuration{})
 }
 

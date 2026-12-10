@@ -205,6 +205,10 @@ func TestSFUOnlyRequiresAnEnabledListener(t *testing.T) {
 	if !configuration.SFU.Only {
 		t.Fatal("SFU_ONLY was ignored")
 	}
+	tcpOnly := mustLoad(t, map[string]string{"SFU_TCP_PORT": "8443", "SFU_ONLY": "true"})
+	if !tcpOnly.SFU.Only || tcpOnly.SFU.EffectiveTransport() != SFUTransportTCP || tcpOnly.SFU.TCPPort != 8443 {
+		t.Fatalf("TCP-only SFU_ONLY mismatch: %+v", tcpOnly.SFU)
+	}
 	for _, values := range []map[string]string{
 		{"SFU_ONLY": "true"},
 		{"SFU_ONLY": "yes", "SFU_UDP_PORT": "7882"},
@@ -212,6 +216,26 @@ func TestSFUOnlyRequiresAnEnabledListener(t *testing.T) {
 		if _, err := Load(values); err == nil {
 			t.Fatalf("accepted invalid SFU policy: %v", values)
 		}
+	}
+}
+
+func TestLoadSFUTransportModes(t *testing.T) {
+	tcpInferred := mustLoad(t, map[string]string{"SFU_TCP_PORT": "8443"})
+	if tcpInferred.SFU == nil || tcpInferred.SFU.EffectiveTransport() != SFUTransportTCP || !tcpInferred.SFU.UsesTCP() || tcpInferred.SFU.UsesUDP() {
+		t.Fatalf("TCP inferred = %+v", tcpInferred.SFU)
+	}
+	bothInferred := mustLoad(t, map[string]string{"SFU_UDP_PORT": "443", "SFU_TCP_PORT": "8443"})
+	if bothInferred.SFU == nil || bothInferred.SFU.EffectiveTransport() != SFUTransportBoth || !bothInferred.SFU.UsesTCP() || !bothInferred.SFU.UsesUDP() {
+		t.Fatalf("both inferred = %+v", bothInferred.SFU)
+	}
+	// Keeping SFU_UDP_PORT alongside SFU_TRANSPORT=tcp enables one-line rollback without deleting ports.
+	explicitTCP := mustLoad(t, map[string]string{"SFU_UDP_PORT": "443", "SFU_TCP_PORT": "8443", "SFU_TRANSPORT": " tcp "})
+	if explicitTCP.SFU == nil || explicitTCP.SFU.EffectiveTransport() != SFUTransportTCP || !explicitTCP.SFU.UsesTCP() || explicitTCP.SFU.UsesUDP() {
+		t.Fatalf("explicit TCP = %+v", explicitTCP.SFU)
+	}
+	explicitUDP := mustLoad(t, map[string]string{"SFU_UDP_PORT": "443", "SFU_TCP_PORT": "8443", "SFU_TRANSPORT": "udp"})
+	if explicitUDP.SFU == nil || explicitUDP.SFU.EffectiveTransport() != SFUTransportUDP || explicitUDP.SFU.UsesTCP() || !explicitUDP.SFU.UsesUDP() {
+		t.Fatalf("explicit UDP = %+v", explicitUDP.SFU)
 	}
 }
 
@@ -394,6 +418,18 @@ func TestLoadRejects(t *testing.T) {
 			"SFU_PUBLIC_IP must be an IPv4 address or DNS hostname"},
 		{"SFU public mapped IPv6", map[string]string{"SFU_UDP_PORT": "7882", "SFU_PUBLIC_IP": "::ffff:198.51.100.5"},
 			"SFU_PUBLIC_IP must be an IPv4 address or DNS hostname"},
+		{"SFU TCP port zero", map[string]string{"SFU_TCP_PORT": "0"},
+			"SFU_TCP_PORT must be a positive integer"},
+		{"SFU TCP port above ceiling", map[string]string{"SFU_TCP_PORT": "65536"},
+			"SFU_TCP_PORT must be between 1 and 65535"},
+		{"SFU invalid transport", map[string]string{"SFU_TCP_PORT": "8443", "SFU_TRANSPORT": "quic"},
+			"SFU_TRANSPORT must be udp, tcp, or both"},
+		{"SFU tcp transport missing port", map[string]string{"SFU_UDP_PORT": "443", "SFU_TRANSPORT": "tcp"},
+			"SFU_TRANSPORT=tcp requires SFU_TCP_PORT"},
+		{"SFU udp transport missing port", map[string]string{"SFU_TCP_PORT": "8443", "SFU_TRANSPORT": "udp"},
+			"SFU_TRANSPORT=udp requires SFU_UDP_PORT"},
+		{"SFU both transport missing tcp port", map[string]string{"SFU_UDP_PORT": "443", "SFU_TRANSPORT": "both"},
+			"SFU_TRANSPORT=both requires both SFU_UDP_PORT and SFU_TCP_PORT"},
 
 		// Bounded integers.
 		{"viewer limit above ceiling",

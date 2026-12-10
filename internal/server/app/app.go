@@ -84,6 +84,7 @@ type Server struct {
 	logger        *slog.Logger
 	media         *sfu.Media
 	mediaMux      ice.UDPMux
+	mediaTCPMux   *forwarding.TCPMux
 	sfuPublicIP   atomic.Pointer[string]
 	stopSFUDNS    func()
 	signalOptions signal.Options
@@ -266,22 +267,46 @@ func (s *Server) start(ctx context.Context, listenPacket func(string, string) (n
 		}
 	}
 	if configuration := s.config.SFU; configuration != nil {
-		connection, listenErr := listenPacket("udp4", net.JoinHostPort(configuration.ListenHost, strconv.Itoa(configuration.Port)))
-		if listenErr != nil {
-			_ = s.stopServing(ctx)
-			return 0, fmt.Errorf("Piik SFU listener failed: %w", listenErr)
-		}
 		factory := diagnostics.PionLoggerFactory()
-		mux, err := forwarding.NewUDPMux(ice.UDPMuxParams{UDPConn: connection, Logger: factory.NewLogger("sfu-udp")}, configuration.PublicIP)
-		if err != nil {
-			_ = connection.Close()
-			_ = s.stopServing(ctx)
-			return 0, fmt.Errorf("Piik SFU UDP mux: %w", err)
-		}
-		s.mediaMux = mux
 		settings := webrtc.SettingEngine{LoggerFactory: factory}
-		settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
-		settings.SetICEUDPMux(s.mediaMux)
+		networkTypes := make([]webrtc.NetworkType, 0, 2)
+		if configuration.UsesUDP() {
+			connection, listenErr := listenPacket("udp4", net.JoinHostPort(configuration.ListenHost, strconv.Itoa(configuration.Port)))
+			if listenErr != nil {
+				_ = s.stopServing(ctx)
+				return 0, fmt.Errorf("Piik SFU listener failed: %w", listenErr)
+			}
+			mux, err := forwarding.NewUDPMux(ice.UDPMuxParams{UDPConn: connection, Logger: factory.NewLogger("sfu-udp")}, configuration.PublicIP)
+			if err != nil {
+				_ = connection.Close()
+				_ = s.stopServing(ctx)
+				return 0, fmt.Errorf("Piik SFU UDP mux: %w", err)
+			}
+			s.mediaMux = mux
+			networkTypes = append(networkTypes, webrtc.NetworkTypeUDP4)
+			settings.SetICEUDPMux(s.mediaMux)
+		}
+		if configuration.UsesTCP() {
+			tcpListener, listenErr := net.Listen("tcp4", net.JoinHostPort(configuration.ListenHost, strconv.Itoa(configuration.TCPPort)))
+			if listenErr != nil {
+				_ = s.stopServing(ctx)
+				return 0, fmt.Errorf("Piik SFU TCP listener failed: %w", listenErr)
+			}
+			tcpMux, err := forwarding.NewTCPMux(forwarding.TCPMuxParams{
+				Listener:      tcpListener,
+				Logger:        factory.NewLogger("sfu-tcp"),
+				PublicAddress: configuration.PublicIP,
+			})
+			if err != nil {
+				_ = tcpListener.Close()
+				_ = s.stopServing(ctx)
+				return 0, fmt.Errorf("Piik SFU TCP mux: %w", err)
+			}
+			s.mediaTCPMux = tcpMux
+			networkTypes = append(networkTypes, webrtc.NetworkTypeTCP4)
+			settings.SetICETCPMux(s.mediaTCPMux)
+		}
+		settings.SetNetworkTypes(networkTypes)
 		settings.SetIncludeLoopbackCandidate(net.ParseIP(configuration.ListenHost).IsLoopback())
 		s.media = sfu.NewMedia(sfu.MediaOptions{Settings: func() webrtc.SettingEngine {
 			// A Pion API owns its settings snapshot for its entire lifetime.
@@ -290,7 +315,7 @@ func (s *Server) start(ctx context.Context, listenPacket func(string, string) (n
 				snapshot.SetNAT1To1IPs([]string{address}, webrtc.ICECandidateTypeHost)
 			}
 			return snapshot
-		}, Events: func(event sfu.MediaEvent) {
+		}, TCPMux: s.mediaTCPMux, Events: func(event sfu.MediaEvent) {
 			if signaling := s.signaling.Load(); signaling != nil {
 				signaling.HandleSfuMediaEvent(event)
 			}
@@ -367,6 +392,10 @@ func (s *Server) stopServing(ctx context.Context) error {
 	if s.mediaMux != nil {
 		err = errors.Join(err, s.mediaMux.Close())
 		s.mediaMux = nil
+	}
+	if s.mediaTCPMux != nil {
+		err = errors.Join(err, s.mediaTCPMux.Close())
+		s.mediaTCPMux = nil
 	}
 	return err
 }

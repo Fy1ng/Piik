@@ -155,3 +155,98 @@ func TestSFUPublicRewriteConnectsOnSecondLocalAddress(t *testing.T) {
 		t.Fatal("SFU did not answer checks on its advertised interface")
 	}
 }
+
+func TestSFUTCPOnlyPublicRewriteConnectsOnSecondLocalAddress(t *testing.T) {
+	configuration := testConfig(t)
+	configuration.SFU = &config.SFUConfig{
+		ListenHost: "0.0.0.0",
+		TCPPort:    0,
+		Transport:  config.SFUTransportTCP,
+		PublicIP:   "192.0.2.1",
+	}
+	s := start(t, Options{Config: configuration})
+	if s.mediaMux != nil || s.mediaTCPMux == nil {
+		t.Fatalf("TCP-only SFU mux state wrong: udp=%v tcp=%v", s.mediaMux, s.mediaTCPMux)
+	}
+	target := net.IPv4(127, 0, 0, 1)
+	address := target.String()
+	s.sfuPublicIP.Store(&address)
+
+	var settings webrtc.SettingEngine
+	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeTCP4})
+	settings.SetIncludeLoopbackCandidate(true)
+	client, err := webrtc.NewAPI(webrtc.WithSettingEngine(settings)).NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	connected := make(chan struct{}, 1)
+	client.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		if state == webrtc.PeerConnectionStateConnected {
+			select {
+			case connected <- struct{}{}:
+			default:
+			}
+		}
+	})
+	plan := sfu.VoiceConnectionPlan{
+		RoomID: "1234", PeerID: "viewer", SessionID: "session", ConnectionID: "tcp-conn",
+		Publish: []sfu.VoicePublication{{ID: "voice", PeerID: "viewer"}},
+	}
+	offers := make(chan sfu.VoiceDescription, 1)
+	candidates := make(chan webrtc.ICECandidateInit, 8)
+	work, err := s.media.ConfigureVoice(plan, func(e sfu.VoiceMediaEvent) {
+		if e.Description != nil {
+			offers <- *e.Description
+		}
+		if e.Candidate != nil {
+			candidates <- *e.Candidate
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = work(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var offer sfu.VoiceDescription
+	select {
+	case offer = <-offers:
+	case <-ctx.Done():
+		t.Fatal("TCP SFU offer missing")
+	}
+	if err = client.SetRemoteDescription(offer.SDP); err != nil {
+		t.Fatal(err)
+	}
+	answer, err := client.CreateAnswer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = client.SetLocalDescription(answer); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.media.SignalVoice(plan.RoomID, plan.PeerID, plan.SessionID, plan.ConnectionID, sfu.VoiceSignal{
+		Description: &sfu.VoiceDescription{Revision: offer.Revision, SDP: answer},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case cand := <-candidates:
+		parsed, err := ice.UnmarshalCandidate(cand.Candidate)
+		if err != nil || parsed.Address() != address || parsed.NetworkType() != ice.NetworkTypeTCP4 || parsed.TCPType() != ice.TCPTypePassive {
+			t.Fatalf("unexpected TCP SFU candidate: %q (err=%v)", cand.Candidate, err)
+		}
+		if err = client.AddICECandidate(cand); err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("TCP SFU candidate missing")
+	}
+	select {
+	case <-connected:
+	case <-ctx.Done():
+		t.Fatal("TCP-only SFU did not connect on advertised passive TCP candidate")
+	}
+}

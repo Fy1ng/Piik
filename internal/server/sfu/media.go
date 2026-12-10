@@ -36,8 +36,10 @@ type MediaEvent struct {
 
 type MediaOptions struct {
 	// Settings returns a fresh, nonblocking snapshot for each peer. It may
-	// contain the application-owned UDP mux, which Media never closes.
+	// contain the application-owned UDP/TCP muxes, which Media never closes.
 	Settings func() webrtc.SettingEngine
+	// TCPMux optionally exposes per-ufrag TCP send queue pressure for pre-SRTP video dropping.
+	TCPMux *forwarding.TCPMux
 	// Events run without media locks and hand exact handles back to room authority.
 	// Physical close must be scheduled asynchronously from these callbacks.
 	Events func(MediaEvent)
@@ -601,7 +603,7 @@ func (media *Media) PrepareSubscriber(ctx context.Context, fence SubscriptionFen
 	transport, err := forwarding.NewTransport(forwarding.TransportOptions{
 		Source: source, Settings: media.options.Settings(), ConnectionID: fence.ViewerPeerID + ":" + connectionID,
 		InitialBitrate: int(metadata.Formats[len(metadata.Formats)-1].Bitrate), Audio: audio,
-		OnDemandChanged: publication.wakeDemand,
+		TCPMux: media.options.TCPMux, OnDemandChanged: publication.wakeDemand,
 	})
 	if err != nil {
 		return webrtc.SessionDescription{}, err
@@ -712,6 +714,9 @@ func (media *Media) RestartSubscriber(fence SubscriptionFence, connectionID stri
 	offer, err := subscriber.transport.PC.CreateOffer(&webrtc.OfferOptions{ICERestart: true})
 	if err == nil {
 		err = subscriber.transport.PC.SetLocalDescription(offer)
+	}
+	if err == nil {
+		subscriber.transport.RefreshICETransport()
 	}
 	return offer, err
 }

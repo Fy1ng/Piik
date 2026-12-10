@@ -64,12 +64,52 @@ var removedEnvironmentVariables = []struct{ name, reason string }{
 	{"NODE_ENV", "use PIIK_ENV"},
 }
 
-// SFUConfig enables the embedded UDP media listener.
+// SFUTransport selects which embedded SFU media listeners are enabled.
+type SFUTransport string
+
+const (
+	SFUTransportUDP  SFUTransport = "udp"
+	SFUTransportTCP  SFUTransport = "tcp"
+	SFUTransportBoth SFUTransport = "both"
+)
+
+// SFUConfig enables the embedded SFU media listener(s).
 type SFUConfig struct {
 	ListenHost string
 	Port       int
+	TCPPort    int
+	Transport  SFUTransport
 	PublicIP   string
 	Only       bool
+}
+
+// EffectiveTransport returns the resolved SFU transport mode, preserving zero-value
+// UDP semantics for direct struct construction when Transport and TCPPort are unset.
+func (c *SFUConfig) EffectiveTransport() SFUTransport {
+	if c == nil {
+		return ""
+	}
+	if c.Transport != "" {
+		return c.Transport
+	}
+	switch {
+	case c.Port > 0 && c.TCPPort > 0:
+		return SFUTransportBoth
+	case c.TCPPort > 0:
+		return SFUTransportTCP
+	default:
+		return SFUTransportUDP
+	}
+}
+
+func (c *SFUConfig) UsesUDP() bool {
+	transport := c.EffectiveTransport()
+	return transport == SFUTransportUDP || transport == SFUTransportBoth
+}
+
+func (c *SFUConfig) UsesTCP() bool {
+	transport := c.EffectiveTransport()
+	return transport == SFUTransportTCP || transport == SFUTransportBoth
 }
 
 // Config describes runtime configuration. Zero values mean open site
@@ -295,17 +335,54 @@ func parseSFU(env map[string]string) (*SFUConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	rawPort := strings.TrimSpace(env["SFU_UDP_PORT"])
-	if rawPort == "" {
-		if only {
-			return nil, errors.New("SFU_ONLY requires SFU_UDP_PORT")
+	rawTransport := strings.ToLower(strings.TrimSpace(env["SFU_TRANSPORT"]))
+	var transport SFUTransport
+	switch SFUTransport(rawTransport) {
+	case "":
+	case SFUTransportUDP, SFUTransportTCP, SFUTransportBoth:
+		transport = SFUTransport(rawTransport)
+	default:
+		return nil, errors.New("SFU_TRANSPORT must be udp, tcp, or both")
+	}
+
+	rawUDPPort := strings.TrimSpace(env["SFU_UDP_PORT"])
+	rawTCPPort := strings.TrimSpace(env["SFU_TCP_PORT"])
+	var udpPort, tcpPort int64
+	if rawUDPPort != "" {
+		udpPort, err = parseBoundedInteger(rawUDPPort, 0, "SFU_UDP_PORT", 1, maxPort)
+		if err != nil {
+			return nil, err
 		}
-		return nil, nil
 	}
-	port, err := parseBoundedInteger(rawPort, 0, "SFU_UDP_PORT", 1, maxPort)
-	if err != nil {
-		return nil, err
+	if rawTCPPort != "" {
+		tcpPort, err = parseBoundedInteger(rawTCPPort, 0, "SFU_TCP_PORT", 1, maxPort)
+		if err != nil {
+			return nil, err
+		}
 	}
+
+	switch transport {
+	case "":
+		if udpPort == 0 && tcpPort == 0 {
+			if only {
+				return nil, errors.New("SFU_ONLY requires SFU_UDP_PORT or SFU_TCP_PORT")
+			}
+			return nil, nil
+		}
+	case SFUTransportUDP:
+		if udpPort == 0 {
+			return nil, errors.New("SFU_TRANSPORT=udp requires SFU_UDP_PORT")
+		}
+	case SFUTransportTCP:
+		if tcpPort == 0 {
+			return nil, errors.New("SFU_TRANSPORT=tcp requires SFU_TCP_PORT")
+		}
+	case SFUTransportBoth:
+		if udpPort == 0 || tcpPort == 0 {
+			return nil, errors.New("SFU_TRANSPORT=both requires both SFU_UDP_PORT and SFU_TCP_PORT")
+		}
+	}
+
 	listenHost := strings.TrimSpace(env["SFU_LISTEN_HOST"])
 	if listenHost == "" {
 		listenHost = "0.0.0.0"
@@ -334,7 +411,9 @@ func parseSFU(env map[string]string) (*SFUConfig, error) {
 	}
 	return &SFUConfig{
 		ListenHost: listenHost,
-		Port:       int(port),
+		Port:       int(udpPort),
+		TCPPort:    int(tcpPort),
+		Transport:  transport,
 		PublicIP:   publicIP,
 		Only:       only,
 	}, nil

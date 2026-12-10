@@ -34,6 +34,10 @@ type TransportOptions struct {
 	ConnectionID   string
 	InitialBitrate int
 	Audio          webrtc.TrackLocal
+	// TCPMux enables pre-SRTP TCP congestion probing for this peer's local ICE ufrag.
+	TCPMux *TCPMux
+	// CongestionProbe overrides TCPMux probing when provided (used by unit tests).
+	CongestionProbe func() (int64, bool)
 	// OnDemandChanged must only signal its owner without blocking or reentering
 	// Transport. Callers can coalesce signals in their existing bounded owner.
 	OnDemandChanged func()
@@ -47,6 +51,9 @@ type Transport struct {
 	VideoSender  *webrtc.RTPSender
 	AudioSender  *webrtc.RTPSender
 	source       *Source
+	tcpMux       *TCPMux
+	audioPriorityEnabled bool
+	localUfrag   atomic.Pointer[string]
 	estimator    *sendsidebwe.SendSideBWE
 	prober       *ccutils.Prober
 	probe        ccutils.ProbeClusterInfo
@@ -66,7 +73,11 @@ func NewTransport(options TransportOptions) (_ *Transport, err error) {
 	if options.Source == nil || options.ConnectionID == "" || options.InitialBitrate <= 0 {
 		return nil, errors.New("forwarding transport options are invalid")
 	}
-	transport := &Transport{source: options.Source}
+	transport := &Transport{
+		source:               options.Source,
+		tcpMux:               options.TCPMux,
+		audioPriorityEnabled: options.Audio != nil && options.Source.Codec().PayloadType != defaultPriorityAudioPT,
+	}
 	transport.target.Store(int64(options.InitialBitrate))
 	defer func() {
 		if err != nil {
@@ -145,6 +156,17 @@ func NewTransport(options TransportOptions) (_ *Transport, err error) {
 	transport.Output = NewOutput(track, int64(options.InitialBitrate))
 	transport.Output.feedbackObserved = transport.observed.Load
 	transport.Output.congestionState = transport.estimator.CongestionState
+	if options.CongestionProbe != nil {
+		transport.Output.congestionProbe = options.CongestionProbe
+	} else if transport.tcpMux != nil {
+		transport.Output.congestionProbe = transport.tcpCongestionProbe
+	}
+	if transport.tcpMux != nil {
+		transport.RefreshICETransport()
+		transport.PC.OnICEConnectionStateChange(func(webrtc.ICEConnectionState) {
+			transport.RefreshICETransport()
+		})
+	}
 	track.Receiver().(*outputReceiver).output = transport.Output
 	transport.Output.onActivity = transport.mediaActivity
 	transport.Output.onDemandChanged = options.OnDemandChanged
@@ -199,9 +221,47 @@ func (transport *Transport) SetConnected() error {
 		return err
 	}
 	transport.attached = true
+	transport.RefreshICETransport()
 	transport.Output.SetConnected()
 	transport.Output.Reconcile()
 	return nil
+}
+
+// RefreshICETransport synchronizes the cached local ICE ufrag and audio payload
+// priority with the shared TCP mux (including after ICE restarts).
+func (transport *Transport) RefreshICETransport() {
+	if transport.tcpMux == nil || transport.PC == nil {
+		return
+	}
+	sctp := transport.PC.SCTP()
+	if sctp == nil || sctp.Transport() == nil || sctp.Transport().ICETransport() == nil {
+		return
+	}
+	params, err := sctp.Transport().ICETransport().GetLocalParameters()
+	if err != nil || params.UsernameFragment == "" {
+		return
+	}
+	ufrag := params.UsernameFragment
+	if prev := transport.localUfrag.Load(); prev != nil && *prev == ufrag {
+		return
+	}
+	transport.localUfrag.Store(&ufrag)
+	transport.tcpMux.SetAudioPriority(ufrag, defaultPriorityAudioPT, transport.audioPriorityEnabled)
+}
+
+func (transport *Transport) tcpCongestionProbe() (int64, bool) {
+	if transport.tcpMux == nil {
+		return 0, false
+	}
+	ufrag := transport.localUfrag.Load()
+	if ufrag == nil || *ufrag == "" {
+		transport.RefreshICETransport()
+		ufrag = transport.localUfrag.Load()
+		if ufrag == nil || *ufrag == "" {
+			return 0, false
+		}
+	}
+	return transport.tcpMux.QueuedBytes(*ufrag)
 }
 
 func (transport *Transport) CurrentSource() *Source {

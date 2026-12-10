@@ -178,14 +178,18 @@ denial. When an error prevents completion, stop the affected operation and
 report it to the waiting owner. Reuse recovery whenever the required action
 is the same. [Error-handling philosophy](https://erlang.org/download/armstrong_thesis_2003.pdf)
 
-Place recovery at the owner that can safely repeat and bound the work. Trace
-the failure the existing path leaves unresolved. Before expanding scope for a
-speculative race or security edge case, explain the failure, the evidence for
-its likelihood and the implementation and maintenance cost. Get the user's
-agreement before adding the mechanism. [End-to-end argument](https://web.mit.edu/Saltzer/www/publications/endtoend/endtoend.pdf)
+Place recovery at the owner that can safely repeat and bound the work, rather
+than duplicating partial defenses in lower layers
+([End-to-end argument](https://web.mit.edu/Saltzer/www/publications/endtoend/endtoend.pdf)).
+Trace the failure the existing path leaves unresolved. Before expanding scope
+for a speculative race or security edge case, explain the failure, the evidence
+for its likelihood and the implementation and maintenance cost, and get the
+user's agreement before adding the mechanism (see
+[context governance](../research/agent-context-governance.md#instructions-and-skills)).
 
-Exercise optional paths directly when ordinary success could conceal their
-failure. Keep the result and reason in the owning operation's report.
+Exercise optional protocol and capability paths directly when ordinary success
+could conceal their failure or ossification. Keep the result and reason in the
+owning operation's report.
 [RFC 9170, sections 2.2 and 4.4](https://www.rfc-editor.org/rfc/rfc9170.html#section-2.2)
 
 ## Implementation Rules
@@ -341,7 +345,7 @@ UI control and surface selection belongs to the
 [visual language](./visual-language.md#control-selection), including when tools
 remain attached, float or detach.
 
-These boundaries align with [W3C consistent identification](https://www.w3.org/WAI/WCAG21/Understanding/consistent-identification.html),
+These boundaries align with [W3C consistent identification](https://www.w3.org/WAI/WCAG22/Understanding/consistent-identification.html),
 [GOV.UK contribution criteria](https://design-system.service.gov.uk/community/contribution-criteria/)
 and [bounded contexts](https://martinfowler.com/bliki/BoundedContext.html): keep
 repeated functions recognizable, justify shared patterns, and preserve real

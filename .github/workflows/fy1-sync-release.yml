@@ -417,7 +417,7 @@ jobs:
             fi
           done
           umask 077
-          printf '%s' "$PIIK_ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/piik-android.keystore"
+          printf '%s' "$PIIK_ANDROID_KEYSTORE_BASE64" | tr -d '\r\n' | base64 --decode > "$RUNNER_TEMP/piik-android.keystore"
 
       - name: Build and verify signed Android APK
         env:

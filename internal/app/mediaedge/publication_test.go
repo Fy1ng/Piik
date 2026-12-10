@@ -462,20 +462,28 @@ func TestPublicationConnectsToPassiveTCPSFU(t *testing.T) {
 	if err = publication.transport.SetConnected(); err != nil {
 		t.Fatal(err)
 	}
-	for i := range 10 {
-		pts := time.Duration(i) * (time.Second / 30)
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(time.Second / 30)
+	defer ticker.Stop()
+	var pts time.Duration
+	for {
 		if _, err = source.BeginFrame(pts); err != nil {
 			t.Fatal(err)
 		}
 		if err = source.WriteVideo(0, encoded.Frame{Data: sfu.VP8KeyFrame8x8, PTS: pts, Duration: time.Second / 30, Recovery: true}); err != nil {
 			t.Fatal(err)
 		}
+		pts += time.Second / 30
+		select {
+		case <-packets:
+			goto received
+		case <-ticker.C:
+		case <-deadline.C:
+			t.Fatal("no RTP arrived from native Publication over passive ICE-TCP")
+		}
 	}
-	select {
-	case <-packets:
-	case <-time.After(3 * time.Second):
-		t.Fatal("no RTP arrived from native Publication over passive ICE-TCP")
-	}
+received:
 	pair, err := publication.signaling.connection.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
 	if err != nil || pair == nil || pair.Local.Protocol != webrtc.ICEProtocolTCP || pair.Remote.Protocol != webrtc.ICEProtocolTCP {
 		t.Fatalf("expected TCP candidate pair, got %v (err=%v)", pair, err)

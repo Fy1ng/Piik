@@ -306,6 +306,7 @@ fn image_directory_and_active_host_output_fit_the_domain_socket_budget() {
             id: Uuid::new_v4(),
             name: "名".repeat(40),
             version: "a".repeat(64),
+            unlisted: false,
         })
         .collect();
     for index in 0..64 {
@@ -393,6 +394,7 @@ fn image_directory_and_active_host_output_fit_the_domain_socket_budget() {
             name: user.name.clone(),
             avatar: Some(picture.clone()),
             credential: [255; 32],
+            unlisted: false,
         })
         .collect();
     durable.header.hosted_rooms = state

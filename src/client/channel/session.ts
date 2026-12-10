@@ -1977,6 +1977,8 @@ export class ChannelSession {
     await this.request({ type: "set_profile", name, avatar });
     if (name !== undefined) stored(nameKey, name.trim());
   }, false);
+  hideOfflineMember = (userId: string): Promise<void> =>
+    this.action(`hide-offline:${userId}`, () => this.request({ type: "hide_offline_member", userId }), false);
   updateDomain = (settings: Partial<DomainSettings>): Promise<void> => this.action("domain", () => this.request({ type: "update_domain", ...settings }), false);
   setRoomCreationPolicy = (policy: Extract<ChannelCommand, { type: "set_room_creation_policy" }>["policy"]): Promise<void> =>
     this.action("domain", () => this.request({ type: "set_room_creation_policy", policy }), false);

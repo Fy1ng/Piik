@@ -48,6 +48,8 @@ const errorRules: readonly [codes: string[] | RegExp, copy: ErrorMessage | Chann
   [["unknown_outcome"], "channel.error.unknownOutcome"],
   [["room_busy", "capture_pending", "storage_busy"], "channel.error.busy"],
   [["room_creation_restricted"], "channel.error.roomCreationRestricted"],
+  [["user_online"], "channel.people.hideOfflineOnline"],
+  [["unknown_user"], "channel.people.hideOfflineUnavailable"],
   [["file_transfer_interrupted"], "channel.attachment.transferInterrupted"],
   [["file_storage_full"], "channel.attachment.storageFull"],
   [["file_storage_unavailable"], "channel.attachment.storageUnavailable"],

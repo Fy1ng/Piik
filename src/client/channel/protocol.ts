@@ -27,7 +27,9 @@ export const roomInvitationSchema = z.discriminatedUnion("state", [
   z.object({ state: z.literal("missing") }),
   z.object({ state: z.literal("available"), key: id }),
 ]);
-export const userSummarySchema = z.object({ id, name: z.string(), version: z.string().regex(/^[a-f0-9]{64}$/) });
+export const userSummarySchema = z.object({
+  id, name: z.string(), version: z.string().regex(/^[a-f0-9]{64}$/), unlisted: z.boolean().optional(),
+});
 export const userSchema = userSummarySchema.extend({ avatar: identityImageSchema.nullable() });
 export const profilePageSchema = z.object({ profiles: z.array(userSchema), total: z.number().int().nonnegative(), nextCursor: id.nullable() });
 export type ProfilePage = z.infer<typeof profilePageSchema>;
@@ -167,7 +169,7 @@ export const snapshotSchema = z.object({
     ]), z.uuid()])).optional(),
   }).optional(),
   channel: z.object({
-    id, name: z.string(), icon: identityIconSchema, ownerId: id.nullable(), rooms: z.array(roomSchema), historyWindow: z.number().int().positive(), userCount: z.number().int().nonnegative(),
+    id, name: z.string(), icon: identityIconSchema, ownerId: id.nullable(), rooms: z.array(roomSchema), historyWindow: z.number().int().positive(), userCount: z.number().int().nonnegative(), directoryVersion: z.number().int().nonnegative().optional(),
     roomCreationPolicy: roomCreationPolicySchema, askUnnamedMemberName: z.boolean(), hostingMode: z.enum(["lightweight", "hosted"]),
     can: permissionsSchema,
     // The operator's inventory. The Core leaves it out for everyone else, and the page hands it back.
@@ -440,6 +442,7 @@ export type ChannelCommand =
   | ({ type: "update_domain" } & Partial<DomainSettings>)
   | { type: "set_room_creation_policy"; policy: RoomCreationPolicy }
   | { type: "profiles"; ids?: string[]; after?: string; query?: string }
+  | { type: "hide_offline_member"; userId: string }
   | { type: "input_register"; publicationId: string; flowId: string; secret: number[] }
   | { type: "accept_room_installation"; roomId: string; installation: string }
   | { type: "host_register"; installation: string; room: RoomSummary; resumeBinding?: string }

@@ -19,6 +19,8 @@ pub struct User {
     pub name: String,
     pub avatar: Option<String>,
     pub version: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlisted: bool,
     #[serde(skip)]
     credential: [u8; 32],
 }
@@ -30,6 +32,7 @@ impl User {
             name: self.name.clone(),
             avatar: self.avatar.clone(),
             credential: self.credential,
+            unlisted: self.unlisted,
         }
     }
 
@@ -38,6 +41,7 @@ impl User {
             id: self.id,
             name: self.name.clone(),
             version: self.version.clone(),
+            unlisted: self.unlisted,
         }
     }
     pub fn profile(&self) -> crate::wire::UserInfo {
@@ -174,6 +178,10 @@ impl Endpoint {
 }
 
 impl Identity {
+    pub fn listed_user_count(&self) -> usize {
+        self.users.values().filter(|user| !user.unlisted).count()
+    }
+
     pub fn profiles(
         &self,
         ids: Option<&[Uuid]>,
@@ -200,13 +208,15 @@ impl Identity {
         }
         let query = query.to_lowercase();
         let matches = |user: &&User| {
-            query.is_empty()
-                || user
-                    .name
+            if query.is_empty() {
+                !user.unlisted
+            } else {
+                user.name
                     .nfc()
                     .collect::<String>()
                     .to_lowercase()
                     .contains(&query)
+            }
         };
         let start = after.map_or(Unbounded, Excluded);
         let mut page = self
@@ -220,7 +230,7 @@ impl Identity {
             .map(User::profile)
             .collect();
         let (has_more, total) = if query.is_empty() {
-            (page.next().is_some(), self.users.len())
+            (page.next().is_some(), self.listed_user_count())
         } else {
             let remaining = page.count();
             let earlier = after.map_or(0, |cursor| {
@@ -283,11 +293,18 @@ impl Identity {
         if let Some(key) = owner_key {
             return key == self.owner_key
                 && self.users.get(&self.owner_id).is_none_or(|user| {
-                    user.credential != digest(&self.owner_credential())
+                    user.credential != digest(&self.owner_credential()) || user.unlisted
                 });
         }
-        // A supplied personal credential must already belong to a stored user.
-        credential.is_none()
+        // A supplied personal credential must already belong to a stored user;
+        // returning while unlisted restores directory visibility and persists.
+        match credential {
+            None => true,
+            Some(value) => self
+                .user_for_credential(value)
+                .and_then(|id| self.users.get(&id))
+                .is_some_and(|user| user.unlisted),
+        }
     }
 
     pub fn admit(
@@ -339,8 +356,10 @@ impl Identity {
             name: name.to_owned(),
             avatar: None,
             version: profile_version(name, &None),
+            unlisted: false,
             credential: digest(&credential),
         });
+        user.unlisted = false;
         if owner {
             user.credential = digest(&credential);
         }
@@ -403,11 +422,15 @@ impl Identity {
         let mut restored = BTreeMap::new();
         for user in users {
             user.validate()?;
+            if user.id == owner_id && user.unlisted {
+                return Err("invalid_state");
+            }
             let user = User {
                 version: profile_version(&user.name, &user.avatar),
                 id: user.id,
                 name: user.name,
                 avatar: user.avatar,
+                unlisted: user.unlisted,
                 credential: user.credential,
             };
             if restored.insert(user.id, user).is_some() {
@@ -452,6 +475,8 @@ pub struct StoredUser {
     #[serde(deserialize_with = "crate::wire::avatar")]
     pub avatar: Option<String>,
     pub credential: [u8; 32],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlisted: bool,
 }
 
 impl StoredUser {

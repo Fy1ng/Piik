@@ -58,6 +58,9 @@ pub enum Command {
         after: Option<Uuid>,
         query: Option<String>,
     },
+    HideOfflineMember {
+        user_id: Uuid,
+    },
     UpdateDomain {
         #[serde(skip_serializing_if = "Option::is_none")]
         name: Option<String>,
@@ -1436,6 +1439,12 @@ pub struct UserSummary {
     pub id: Uuid,
     pub name: String,
     pub version: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlisted: bool,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -1454,6 +1463,8 @@ pub struct ChannelInfo {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removable_rooms: Vec<RemovableRoom>,
     pub user_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub directory_version: u64,
     pub history_window: usize,
     pub id: Uuid,
     pub name: String,

@@ -67,11 +67,12 @@ const exactWarningBudgets = new Map([
   ["docs/deployment.md", [250, 20_000]],
   ["docs/status.md", [120, 12_000]],
   ["docs/todo.md", [160, 16_000]],
+  ["docs/verification-status.md", [250, 20_000]],
   ["docs/standards/remote-control.md", [180, 16_000]],
-  ...["engineering", "media-quality", "naming", "versioning"]
-    .map((name) => [`docs/standards/${name}.md`, [250, 20_000]]),
 ]);
 const prefixWarningBudgets = [
+  ["docs/standards/", 250, 20_000],
+  [".agents/skills/", 250, 20_000],
   ["docs/adr/", 350, 30_000],
   ["docs/research/", 650, 50_000],
   ["docs/operations/", 250, 20_000],

@@ -55,6 +55,8 @@ test("room creation keeps its optional forwarding default and validates the crea
   const forwarding = markup.match(/<details\b[^>]*>.*?<\/details>/g)?.find(section => section.includes('name="relay-capacity"'));
   expect(forwarding?.match(/<summary\b[^>]*>(.*?)<\/summary>/)?.[1]).toContain(say("channel.forwarding.auto"));
   expect(markup).not.toContain('name="audioBitrate"');
+  expect(submitButton(markup)).toHaveLength(1);
+  expect(submitButton(markup)?.[0]).toContain(`form="${markup.match(/<form\b[^>]*\bid="([^"]+)"/)?.[1]}"`);
   try {
     await act(() => root.render(dialog()));
     const submit = Array.from(container.getElementsByTagName("button")).filter(button => button.getAttribute("type") === "submit");
@@ -324,6 +326,82 @@ test.each(["person", "site"])("the room creation draft and unsubmitted archives 
     expect(hasInput("Late inspection")).toBe(false);
     expect(container.textContent).not.toContain("still-inspecting.zip");
     expect(restoreRoomBackup).not.toHaveBeenCalled();
+  } finally { await act(() => root.unmount()); vi.restoreAllMocks(); vi.unstubAllGlobals(); }
+});
+
+test("room creation retires draft, password, file and overlapping inspection across A->B->A and temporary permission loss", async () => {
+  const { root, container, dispatch } = mountReactDOM();
+  type CopyInspection = { settings: { name: string }; retainedFileCount: number };
+  const pendingInspections: ((result: CopyInspection) => void)[] = [];
+  const inspectRoomCopy = vi.fn(() => new Promise<CopyInspection>(resolve => { pendingInspections.push(resolve); }));
+  const onClose = vi.fn(), onCreated = vi.fn();
+  const render = (person: string, policy: "ordinary" | "owner_only" = "ordinary") => act(() => {
+    const channel = { self: { id: person }, state: { channel: { id: "home", hostingMode: "lightweight" } },
+      connection: "connected", pending: new Set(), inspectRoomCopy } as unknown as ChannelController;
+    root.render(createElement(ChannelRoomCreateDialog, { channel, creationPolicy: policy, onClose, onCreated }));
+  });
+  const inputs = () => Array.from(container.getElementsByTagName("input"));
+  const selectCopy = (name: string) => {
+    const home = Array.from(container.getElementsByTagName("*")).find(node => node.getAttribute("class") === "c3-room-copy-source")!;
+    const input = home.getElementsByTagName("input")[0]!;
+    Object.assign(input, { type: "file", files: [new File(["fixture"], name)] });
+    return act(() => dispatch("change", input));
+  };
+  const copyButton = () => Array.from(container.getElementsByTagName("button"))
+    .find(button => button.textContent === say("room.copy.load"))!;
+  const setPrivatePassword = async (password: string) => {
+    const privateRadio = inputs().find(input => (input as unknown as HTMLInputElement).type === "radio" && (input as unknown as HTMLInputElement).value === "private");
+    if (privateRadio && !(privateRadio as unknown as HTMLInputElement).checked) {
+      await act(() => dispatch("click", Object.assign(privateRadio, { checked: true })));
+    }
+    const passwordInput = inputs().find(input => (input as unknown as HTMLInputElement).type === "password")!;
+    await act(() => dispatch("change", Object.assign(passwordInput, { type: "password", value: password })));
+  };
+  const hasValue = (value: string) => inputs().some(node => (node as unknown as HTMLInputElement).value === value);
+  try {
+    // 1. A -> B -> A without editing B must not revive A's name, password or selected file.
+    await render("alice");
+    await selectCopy("alice.zip");
+    await act(async () => pendingInspections.shift()!({ settings: { name: "Alice room" }, retainedFileCount: 1 }));
+    await setPrivatePassword("alice-secret");
+    expect(hasValue("Alice room")).toBe(true);
+    expect(hasValue("alice-secret")).toBe(true);
+    expect(container.textContent).toContain("alice.zip");
+
+    await render("bob");
+    await render("alice");
+    expect(hasValue("Alice room")).toBe(false);
+    expect(hasValue("alice-secret")).toBe(false);
+    expect(container.textContent).not.toContain("alice.zip");
+
+    // 2. Temporary permission loss (ordinary -> owner_only -> ordinary) retires draft, password and file.
+    await selectCopy("alice-second.zip");
+    await act(async () => pendingInspections.shift()!({ settings: { name: "Alice private" }, retainedFileCount: 1 }));
+    await setPrivatePassword("policy-secret");
+    await render("alice", "owner_only");
+    await render("alice", "ordinary");
+    expect(hasValue("Alice private")).toBe(false);
+    expect(hasValue("policy-secret")).toBe(false);
+    expect(container.textContent).not.toContain("alice-second.zip");
+
+    // 3. Stale inspection from prior A lifetime cannot clear or overwrite a newer A inspection.
+    await selectCopy("stale-a.zip");
+    expect(copyButton().hasAttribute("disabled")).toBe(true);
+    await render("bob");
+    await render("alice");
+    expect(copyButton().hasAttribute("disabled")).toBe(false);
+    await selectCopy("fresh-a.zip");
+    expect(copyButton().hasAttribute("disabled")).toBe(true);
+    // Resolve stale first inspection while fresh inspection is still pending.
+    await act(async () => pendingInspections.shift()!({ settings: { name: "Stale A" }, retainedFileCount: 9 }));
+    expect(copyButton().hasAttribute("disabled")).toBe(true);
+    expect(hasValue("Stale A")).toBe(false);
+    expect(container.textContent).not.toContain("stale-a.zip");
+    // Now resolve the fresh inspection.
+    await act(async () => pendingInspections.shift()!({ settings: { name: "Fresh A" }, retainedFileCount: 2 }));
+    expect(copyButton().hasAttribute("disabled")).toBe(false);
+    expect(hasValue("Fresh A")).toBe(true);
+    expect(container.textContent).toContain("fresh-a.zip");
   } finally { await act(() => root.unmount()); vi.restoreAllMocks(); vi.unstubAllGlobals(); }
 });
 

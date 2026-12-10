@@ -109,6 +109,7 @@ async fn participant() -> Result<()> {
             snapshot_form: Default::default(),
             version: piik_core::PRODUCT_VERSION,
             name: "Kernel Native reader".into(),
+            avatar: None,
             credential: None,
             owner_key: None,
             session_id: None,

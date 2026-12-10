@@ -76,7 +76,7 @@ impl User {
     }
 }
 
-pub(crate) fn valid_member_name(name: &str) -> bool {
+pub fn valid_member_name(name: &str) -> bool {
     name == name.trim() && name.encode_utf16().count() <= MEMBER_NAME_UTF16_LIMIT
 }
 
@@ -130,6 +130,7 @@ pub struct Admission<'a> {
     pub owner_key: Option<&'a str>,
     pub resume: Option<&'a str>,
     pub name: &'a str,
+    pub avatar: Option<&'a str>,
     pub app_forwarding_limit: Option<Option<u32>>,
 }
 
@@ -301,6 +302,12 @@ impl Identity {
         if !valid_member_name(name) {
             return Err("invalid_name");
         }
+        if input
+            .avatar
+            .is_some_and(|value| !crate::wire::valid_identity_image(value))
+        {
+            return Err("invalid_identity_image");
+        }
         let existing = input
             .credential
             .and_then(|value| self.user_for_credential(value));
@@ -334,12 +341,16 @@ impl Identity {
         } else {
             Uuid::new_v4().to_string()
         };
-        let user = self.users.entry(user_id).or_insert_with(|| User {
-            id: user_id,
-            name: name.to_owned(),
-            avatar: None,
-            version: profile_version(name, &None),
-            credential: digest(&credential),
+        let user = self.users.entry(user_id).or_insert_with(|| {
+            let avatar = input.avatar.map(str::to_owned);
+            let version = profile_version(name, &avatar);
+            User {
+                id: user_id,
+                name: name.to_owned(),
+                avatar,
+                version,
+                credential: digest(&credential),
+            }
         });
         if owner {
             user.credential = digest(&credential);
@@ -492,7 +503,35 @@ mod tests {
             credential,
             resume,
             name: "Friend",
+            avatar: None,
         }
+    }
+
+    #[test]
+    fn join_avatar_applies_only_to_new_identities_and_validates_image_data() {
+        let mut identity = Identity::new("owner".into());
+        let valid_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
+        let second_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let mut bad = input(None, None, None);
+        bad.avatar = Some("https://example.invalid/avatar.png");
+        assert_eq!(identity.admit(&BTreeSet::new(), bad, Uuid::new_v4(), 0).err(), Some("invalid_identity_image"));
+
+        let mut fresh = input(None, None, None);
+        fresh.name = "Ada";
+        fresh.avatar = Some(valid_png);
+        let first = identity.admit(&BTreeSet::new(), fresh, Uuid::new_v4(), 0).unwrap();
+        let uid = user(&identity, &first);
+        assert_eq!(identity.users[&uid].name, "Ada");
+        assert_eq!(identity.users[&uid].avatar.as_deref(), Some(valid_png));
+
+        // Returning with the saved credential keeps the saved channel profile intact.
+        let mut returning = input(None, Some(&first.credential), None);
+        returning.name = "Changed";
+        returning.avatar = Some(second_png);
+        let second = identity.admit(&BTreeSet::new(), returning, Uuid::new_v4(), 10).unwrap();
+        assert_eq!(user(&identity, &second), uid);
+        assert_eq!(identity.users[&uid].name, "Ada");
+        assert_eq!(identity.users[&uid].avatar.as_deref(), Some(valid_png));
     }
 
     #[test]

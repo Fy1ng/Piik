@@ -1239,6 +1239,7 @@ impl Session {
                     can_receive_video_layers: true,
                     app_forwarding_limit: self.hosting.as_ref().filter(|_| self.service_admission.is_none()).map(|_| self.forwarding_limit),
                     name: self.config.name.clone(),
+                    avatar: None,
                     credential: self.config.credential.clone(),
                     owner_key: self.config.owner_key.clone(),
                     session_id: self.live.as_ref().map(|live| live.session.to_string()),

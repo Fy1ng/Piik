@@ -1019,6 +1019,7 @@ mod tests {
                         version: crate::PRODUCT_VERSION,
                         snapshot_form: Default::default(),
                         name,
+                        avatar: None,
                         capabilities: PeerCapabilities {
                             can_use_peer_transport: true,
                             ..PeerCapabilities::default()

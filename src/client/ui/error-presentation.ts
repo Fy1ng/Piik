@@ -105,6 +105,7 @@ const errorRules: readonly [codes: string[] | RegExp, copy: ErrorMessage | Chann
   [["watch_update_failed"], "watch.updateFailed"],
   [["watch_path_unavailable"], "channel.error.roomCommunicationFailed", true],
   [["invalid_title"], "channel.error.invalidTitle"],
+  [["default_profile_save_failed"], "client.launcher.defaultProfileSaveFailed"],
   [["capture_failed"], "channel.error.captureFailed"],
   [["capture_audio_failed"], "channel.error.captureAudioFailed"],
   [["voice_noise_processing_failed"], "voice.noise.failed"],

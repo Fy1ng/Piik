@@ -434,7 +434,7 @@ export type ChannelCommand =
   | { type: "join_watch"; roomId: string; id: string; mode: WatchMode | null }
   | { type: "set_watch_byte_source"; roomId: string; id: string; byteSource: WatchByteSource | null }
   | { type: "stop_watch"; successorScreenId?: string; roomId: string; id: string }
-  | (ProductVersion & { type: "join"; snapshotForm?: "conversation"; canUsePeerTransport?: boolean; name: string; credential?: string; ownerKey?: string; sessionId?: string })
+  | (ProductVersion & { type: "join"; snapshotForm?: "conversation"; canUsePeerTransport?: boolean; name: string; avatar?: string; credential?: string; ownerKey?: string; sessionId?: string })
   | { type: "conversation"; packet: ConversationPacket }
   | { type: "set_profile"; name?: string; avatar?: string | null }
   | ({ type: "update_domain" } & Partial<DomainSettings>)

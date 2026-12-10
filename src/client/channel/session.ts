@@ -39,7 +39,8 @@ import { sourceActionKey, type SourceTarget, WatchAddInterrupted, messageRemoved
 import { loadRoomHosting, roomDatabaseName } from "./hosting";
 import { BrowserHosting, browserRoomStorage } from "./browser-hosting";
 import type { BrowserRoomSnapshot, BrowserRoomStage } from "../../../crates/browser/src/hosting-contract";
-import { AppPage, ChannelApp, RoomSettingsRejected, discoverChannelAppHealth, type AppPageMediaSelection, type ChannelStopShortcut, type NativeCaptureSources, type NativeConnectionMetrics, type NativeExternalInputState, type NativeRelayCapacity } from "./app-link";
+import { AppPage, ChannelApp, RoomSettingsRejected, discoverChannelAppHealth, readAppDefaultProfile, type AppPageMediaSelection, type ChannelStopShortcut, type NativeCaptureSources, type NativeConnectionMetrics, type NativeExternalInputState, type NativeRelayCapacity } from "./app-link";
+import { clientRuntimePort } from "../lib/app-launch";
 import { nativeVideoCodecSchema, type NativeCaptureTarget, type EncodingExecution, type NativePageMpdSelection, type NativePageMpdCatalog } from "../native/wire";
 import type { RemoteControlMode } from "../remote-control/protocol";
 import { readRoomPreferences, saveRoomPreferences, subscribeRoomPreferences, type RoomPreferences } from "../lib/room-preferences";
@@ -249,6 +250,7 @@ export class ChannelSession {
   private retry: ReturnType<typeof setTimeout> | null = null;
   private closed = true;
   private provisionalCreator = false;
+  private canAdoptAppDefault = false;
   private releaseDebug?: () => void;
   private feedbackAudio = new FeedbackAudio();
   private feedbackImports = new Map<FeedbackCue, symbol>();
@@ -639,6 +641,7 @@ export class ChannelSession {
     const socket = new WebSocket(url);
     const decoder = new ChannelEventDecoder();
     const credential = this.credential;
+    const savedName = stored(nameKey) ?? "";
     let sentBootstrap: OwnerBootstrap | undefined;
     this.socket = socket;
     this.patch({ connection: this.view.sessionId ? "reconnecting" : "connecting" });
@@ -646,8 +649,27 @@ export class ChannelSession {
       try {
         await this.conversation.initialize();
         if (this.socket !== socket || this.closed) return;
+        let joinName = savedName, joinAvatar: string | undefined;
+        const launchPort = !credential && !this.view.sessionId && !savedName ? clientRuntimePort() : null;
+        if (launchPort !== null) {
+          const probe = new AbortController();
+          const timer = setTimeout(() => probe.abort(), 400);
+          try {
+            const health = await discoverChannelAppHealth({ port: launchPort, waitForPermission: false, signal: probe.signal });
+            if (health && !probe.signal.aborted && this.socket === socket && !this.closed) {
+              const defaults = await readAppDefaultProfile(health, probe.signal);
+              if (defaults) {
+                joinName = defaults.name;
+                joinAvatar = defaults.avatar ?? undefined;
+              }
+            }
+          } catch { /* App default profile is optional on first entry. */ }
+          finally { clearTimeout(timer); }
+        }
+        if (this.socket !== socket || this.closed) return;
         sentBootstrap = this.ownerBootstrap;
-        this.write({ type: "join", ...PRODUCT_VERSION, canUsePeerTransport: typeof RTCPeerConnection === "function", name: stored(nameKey) ?? "", credential, ownerKey: sentBootstrap?.key, sessionId: this.view.sessionId ?? undefined });
+        this.canAdoptAppDefault = !credential && !this.view.sessionId && !joinName && !joinAvatar;
+        this.write({ type: "join", ...PRODUCT_VERSION, canUsePeerTransport: typeof RTCPeerConnection === "function", name: joinName, ...(joinAvatar ? { avatar: joinAvatar } : {}), credential, ownerKey: sentBootstrap?.key, sessionId: this.view.sessionId ?? undefined });
       } catch (error) {
         if (this.socket === socket && !this.closed) {
           this.closeConnection();
@@ -751,6 +773,9 @@ export class ChannelSession {
         this.patch({ ...this.historyView(removed), readByRoom: {}, voicePlaybackByUser: new Map(), sourceReactions: new Map() });
       }
       this.historyOwner = identityKey;
+      if (event.selfProfile.name !== "" || event.selfProfile.avatar !== null) {
+        this.canAdoptAppDefault = false;
+      }
       this.patch({ sessionId: event.sessionId, self: event.selfProfile, profiles: new Map([[event.selfProfile.id, event.selfProfile]]), connection: "connected", error: null, siteURL: this.siteURL(event.state), forwardingLimit });
       for (const room of event.state.channel.rooms) if (room.reading) this.readingRooms.add(room.id);
       for (const stage of this.stages.values()) stage.retireJoiningCandidates();
@@ -1514,6 +1539,11 @@ export class ChannelSession {
         });
         this.app = app;
         this.patch({});
+        if (this.canAdoptAppDefault && typeof (health as { port?: unknown; token?: unknown }).port === "number"
+          && typeof (health as { port?: unknown; token?: unknown }).token === "string") {
+          this.canAdoptAppDefault = false;
+          void this.adoptAppDefaultProfile(health as { port: number; token: string }, state.channel.id, self.id);
+        }
         void app.ready.then(() => {
           if (this.app !== app || this.closed) return;
           this.patch({});
@@ -1973,7 +2003,24 @@ export class ChannelSession {
     return loading;
   }
 
+  private async adoptAppDefaultProfile(health: { port: number; token: string }, channelId: string, userId: string): Promise<void> {
+    const defaults = await readAppDefaultProfile(health);
+    if (!defaults || (!defaults.name && !defaults.avatar)) return;
+    if (this.closed || this.view.connection !== "connected"
+      || this.view.state?.channel.id !== channelId
+      || this.view.self?.id !== userId
+      || this.view.self.name !== "" || this.view.self.avatar !== null) return;
+    try {
+      await this.request({
+        type: "set_profile",
+        ...(defaults.name ? { name: defaults.name } : {}),
+        ...(defaults.avatar ? { avatar: defaults.avatar } : {}),
+      });
+    } catch { /* First-entry default application never interrupts an active channel. */ }
+  }
+
   updateProfile = ({ name, avatar }: ProfileUpdate): Promise<void> => this.action("profile", async () => {
+    this.canAdoptAppDefault = false;
     await this.request({ type: "set_profile", name, avatar });
     if (name !== undefined) stored(nameKey, name.trim());
   }, false);
@@ -4463,6 +4510,7 @@ export class ChannelSession {
   };
 
   private closeConnection(): void {
+    this.canAdoptAppDefault = false;
     this.releaseDebug?.(); this.releaseDebug = undefined;
     this.feedbackImports.clear();
     this.closed = true;

@@ -30,6 +30,8 @@ pub enum Command {
         #[serde(flatten)]
         version: ProductVersion,
         name: String,
+        #[serde(default, deserialize_with = "avatar", skip_serializing_if = "Option::is_none")]
+        avatar: Option<String>,
         credential: Option<String>,
         owner_key: Option<String>,
         session_id: Option<String>,
@@ -420,6 +422,14 @@ pub(crate) fn title(value: &str) -> Option<String> {
 }
 
 pub const IDENTITY_IMAGE_URL_BYTES: usize = 24 * 1024;
+
+pub fn valid_identity_image(value: &str) -> bool {
+    identity_image(value)
+}
+
+pub fn valid_member_name(name: &str) -> bool {
+    crate::identity::valid_member_name(name)
+}
 
 pub(crate) fn identity_image(value: &str) -> bool {
     value.len() <= IDENTITY_IMAGE_URL_BYTES && raster_image(value)

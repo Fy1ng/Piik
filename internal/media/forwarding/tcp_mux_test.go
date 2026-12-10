@@ -470,6 +470,15 @@ func TestOutputCongestionDropFrameBoundaryAndZeroSeqGap(t *testing.T) {
 	if got := len(sink.snapshot()); got != 4 {
 		t.Fatalf("delta Frame 5 forwarded before resync keyframe: got %d packets, want 4", got)
 	}
+	// Verify Resync triggered PLI callback BEFORE feeding the recovery keyframe
+	// (otherwise arriving keyframe cancels the pending PLI request immediately).
+	deadline := time.Now().Add(2 * time.Second)
+	for pliCount.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if pliCount.Load() == 0 {
+		t.Fatal("expected DownTrack.Resync on congestion recovery to emit PLI")
+	}
 
 	// Frame 6 (fresh keyframe, 2 packets): resumes forwarding with ZERO wire RTP sequence gap!
 	output.WriteRTP(makeVP8Ext(10, 18000, true, true, false), 0)
@@ -485,14 +494,6 @@ func TestOutputCongestionDropFrameBoundaryAndZeroSeqGap(t *testing.T) {
 			t.Fatalf("RTP sequence gap at index %d: prev=%d got=%d want=%d",
 				i, headers[i-1].SequenceNumber, headers[i].SequenceNumber, wantSeq)
 		}
-	}
-	// Verify Resync triggered PLI callback (asynchronously via DownTrack's keyframe request event).
-	deadline := time.Now().Add(time.Second)
-	for pliCount.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if pliCount.Load() == 0 {
-		t.Fatal("expected DownTrack.Resync on congestion recovery to emit PLI")
 	}
 	_ = context.Background()
 }

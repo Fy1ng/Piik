@@ -33,7 +33,7 @@ export function ChannelContentReactions({ reactions, session, target, disabled =
   const [open, setOpen] = useState(false);
   const panel = useRef<HTMLDivElement>(null);
   const [sheetOpen, setSheetOpen] = useState(false);
-  const panelRef = useAnchoredPopover(row ?? trigger, panel, { phoneSheet: true, align: "start" });
+  const panelRef = useAnchoredPopover(row ?? trigger, panel, { enabled: sheetOpen, phoneSheet: true, align: "start" });
   function closeActions() {
     if (!panel.current?.matches(":popover-open")) return false;
     panel.current.hidePopover();
@@ -46,7 +46,7 @@ export function ChannelContentReactions({ reactions, session, target, disabled =
     closeActions();
     if (menu.current?.matches(":popover-open")) menu.current.hidePopover();
   }, [session, targetKey]);
-  const menuRef = useAnchoredPopover(trigger, menu, { side: "above", align: "center", closeWhenAnchorClipped: "messageSeq" in target });
+  const menuRef = useAnchoredPopover(trigger, menu, { side: "above", align: "center", enabled: open, closeWhenAnchorClipped: "messageSeq" in target });
   const canSend = !!state?.canSend && !disabled;
   const send = (reaction: typeof REACTION_IDS[number]) => { if (canSend) session?.send({ kind: "reaction", reaction }, target); };
   const counts = REACTION_IDS.filter(reaction => (reactions?.counts[reaction] ?? 0) > 0).map(reaction => {

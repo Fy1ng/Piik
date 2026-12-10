@@ -1,4 +1,4 @@
-import { useCallback, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { openIdentityImage } from "./identity-image";
 
 type ImageEdit = { status: "loading" | "failed" } | { status: "ready"; image: HTMLImageElement };
@@ -7,13 +7,12 @@ type ImageEdit = { status: "loading" | "failed" } | { status: "ready"; image: HT
 export function useIdentityImage(onBusyChange: (busy: boolean) => void) {
   const request = useRef<AbortController | null>(null);
   const [edit, setEdit] = useState<ImageEdit | null>(null);
-  const notifyBusy = useEffectEvent(onBusyChange);
   const retire = useCallback(() => {
     if (!request.current) return;
     request.current.abort();
     request.current = null;
-    notifyBusy(false);
-  }, []);
+    onBusyChange(false);
+  }, [onBusyChange]);
   useLayoutEffect(() => retire, [retire]);
 
   function cancel() {
@@ -24,7 +23,7 @@ export function useIdentityImage(onBusyChange: (busy: boolean) => void) {
   async function open(file: File) {
     request.current?.abort();
     const controller = request.current = new AbortController();
-    notifyBusy(true);
+    onBusyChange(true);
     setEdit({ status: "loading" });
     try {
       const image = await openIdentityImage(file, controller.signal);

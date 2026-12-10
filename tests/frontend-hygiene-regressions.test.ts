@@ -1,3 +1,4 @@
+import "./fixtures/wasm-runtime";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
@@ -5,6 +6,10 @@ import { protectFormComposition } from "../src/client/ui/shortcut-key";
 import { WatchPlayer } from "../src/client/channel/watch-playback";
 import { useChannel } from "../src/client/channel/use-channel";
 import { ChannelSession } from "../src/client/channel/session";
+import { ChannelConversation } from "../src/client/channel/conversation";
+import { PRODUCT_VERSION } from "../src/client/channel/product-version";
+import { DEFAULT_RELAY_CAPACITY, DEFAULT_ROOM_VOICE_BITRATE } from "../src/shared/core-limits";
+import { messageSchema, type ChannelCommand, type ChannelSnapshot } from "../src/client/channel/protocol";
 import type { ChannelController } from "../src/client/channel/types";
 import type { WatchMedia } from "../src/client/channel/watch-media";
 
@@ -20,7 +25,7 @@ describe("Tier 1B frontend hygiene regressions", () => {
     vi.stubGlobal("history", history);
     return { location, localStorage, history };
   };
-  test("protectFormComposition blocks Enter and Escape during IME composition including Safari keyCode 229", () => {
+  test("protectFormComposition handler suppresses Enter and Escape when event reports isComposing or keyCode 229", () => {
     const cases: Array<{ key: string; isComposing: boolean; keyCode: number; blocked: boolean }> = [
       { key: "Enter", isComposing: true, keyCode: 13, blocked: true },
       { key: "Enter", isComposing: false, keyCode: 229, blocked: true },
@@ -61,42 +66,192 @@ describe("Tier 1B frontend hygiene regressions", () => {
     }
   });
 
-  test("ChannelSession.close clears session-scoped room, reaction, playback, and open-failure view state", () => {
-    stubBrowserGlobals();
-    const session = new ChannelSession();
-    try {
-      const internals = session as unknown as {
-        patch(next: Record<string, unknown>): void;
-        readers: Map<string, unknown>;
-        historyOwner: string | undefined;
-      };
-      internals.readers.set("room-1", {});
-      internals.historyOwner = "identity-1";
-      internals.patch({
-        connection: "connected",
-        messagesByRoom: { "room-1": [] },
-        historyByRoom: { "room-1": { hasMore: true, atLatest: true } },
-        historyChangesByRoom: { "room-1": { clearedThrough: 1, deleted: new Set() } },
-        readByRoom: { "room-1": 5 },
-        sourceReactions: new Map([["screen:1", { source: { kind: "screen", id: "1" }, revision: 1, counts: {} }]]),
-        voicePlaybackByUser: new Map([["user-1", { volume: 0.5, muted: false }]]),
-        roomOpenFailures: new Map([["room-1", { code: "storage_busy" }]]),
-      });
+  test("persisted pagehide/pageshow preserves paged-away same-owner history while a different identity Welcome evicts it", async () => {
+    const { location, localStorage } = stubBrowserGlobals();
+    class FakeSocket {
+      static OPEN = 1;
+      static current: FakeSocket;
+      readyState = FakeSocket.OPEN;
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      sent: Array<Record<string, unknown>> = [];
+      constructor(_url: URL) { FakeSocket.current = this; }
+      send(data: string) { this.sent.push(JSON.parse(data)); }
+      close() { this.readyState = 3; this.onclose?.(); }
+      receive(event: object) { this.onmessage?.({ data: JSON.stringify(event) }); }
+    }
+    const view = Object.assign(new EventTarget(), {
+      HTMLIFrameElement: class {},
+      location,
+      localStorage,
+    });
+    const doc = Object.assign(new EventTarget(), {
+      nodeType: 9, defaultView: view, activeElement: null, visibilityState: "visible",
+    });
+    vi.stubGlobal("window", Object.assign(view, { document: doc }));
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("WebSocket", FakeSocket);
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
-      session.close();
-      const after = session.getSnapshot();
-      expect(after.connection).toBe("closed");
-      expect(after.messagesByRoom).toEqual({});
-      expect(after.historyByRoom).toEqual({});
-      expect(after.historyChangesByRoom).toEqual({});
-      expect(after.readByRoom).toEqual({});
-      expect(after.sourceReactions.size).toBe(0);
-      expect(after.voicePlaybackByUser.size).toBe(0);
-      expect(after.roomOpenFailures.size).toBe(0);
-      expect(internals.readers.size).toBe(0);
-      expect(internals.historyOwner).toBeUndefined();
+    const historyLineage = crypto.randomUUID();
+    const hostSessionId = crypto.randomUUID(), bindingId = crypto.randomUUID();
+    const profileVersion = "0".repeat(64);
+    const makeState = (channelId: string, userId: string, sessionId: string, name: string): ChannelSnapshot => ({
+      channel: {
+        id: channelId,
+        ownerId: userId,
+        name: "Friends",
+        icon: "couch",
+        roomCreationPolicy: "ordinary",
+        askUnnamedMemberName: false,
+        hostingMode: "lightweight",
+        historyWindow: 1000,
+        userCount: 1,
+        can: ["create_room", "manage_site"],
+        managedRoomIds: [],
+        removableRooms: [],
+        rooms: [{
+          id: "room-1",
+          name: "Room 1",
+          icon: "couch",
+          creatorId: userId,
+          access: "public",
+          hasPassword: false,
+          hidden: false,
+          can: ["read", "manage", "moderate", "remove"],
+          voiceBitrate: DEFAULT_ROOM_VOICE_BITRATE,
+          relayCapacity: DEFAULT_RELAY_CAPACITY,
+          relayOverride: null,
+          participantSessionIds: [sessionId],
+          historyLineage,
+          lastMessageSeq: 10,
+          fileActivity: [],
+          available: true,
+          reading: true,
+          capabilities: { attachments: true },
+          delivery: { hostSessionId, bindingId },
+        }],
+      },
+      users: [{ id: userId, name, version: profileVersion }],
+      sessions: [{ id: sessionId, userId, online: true, ...PRODUCT_VERSION }],
+      publications: [],
+      voice: [],
+      subscriptions: [],
+      pairs: [],
+      files: [],
+      watchActivities: [],
+      watchSubscriptions: [],
+      watchBytes: [],
+      iceServers: [],
+      invitationOrigin: "https://friends.example",
+    });
+
+    const initial = new ChannelSession();
+    const pendingConversation: Array<ChannelCommand & { requestId: string }> = [];
+    const conversation = (initial as unknown as { conversation: ChannelConversation }).conversation;
+    vi.spyOn(conversation, "send").mockImplementation(async (command, requestId) => {
+      pendingConversation.push({ ...command, requestId });
+    });
+    const deliver = (value: unknown) => (initial as unknown as { receiveConversation(record: unknown): void }).receiveConversation(value);
+
+    const root = createRoot(Object.assign(new EventTarget(), {
+      nodeType: 1, tagName: "DIV", ownerDocument: doc,
+    }) as unknown as HTMLElement);
+    let controller!: ChannelController;
+    function Harness() {
+      controller = useChannel(initial);
+      return null;
+    }
+
+    const channelId = crypto.randomUUID();
+    const userA = crypto.randomUUID(), sessionA1 = crypto.randomUUID(), sessionA2 = crypto.randomUUID();
+    const userB = crypto.randomUUID(), sessionB = crypto.randomUUID();
+    const olderMessage = messageSchema.parse({
+      id: crypto.randomUUID(), seq: 2, userId: userA, text: "older paged-away message", time: 1000,
+      attachments: [], reactions: { revision: 0, counts: {} },
+    });
+
+    try {
+      await act(async () => { root.render(createElement(Harness)); });
+      const firstSocket = FakeSocket.current;
+      await act(async () => {
+        await firstSocket.onopen?.();
+        firstSocket.receive({
+          type: "welcome", ...PRODUCT_VERSION, credential: "cred-a", sessionId: sessionA1,
+          selfProfile: { id: userA, name: "Ada", avatar: null, version: profileVersion },
+          state: makeState(channelId, userA, sessionA1, "Ada"),
+        });
+      });
+      expect(controller.connection).toBe("connected");
+
+      // Load a paged-away historical window through the real RoomReader via loadMessage.
+      const browse = firstSocket.sent.findLast(command => command.type === "browse" && command.active);
+      if (browse) {
+        await act(async () => {
+          firstSocket.receive({ type: "reply", requestId: browse.requestId, result: { type: "done" } });
+        });
+      }
+      await act(async () => {
+        const loading = initial.loadMessage("room-1", 2);
+        await vi.waitFor(() => expect(pendingConversation.some(cmd => cmd.type === "history" && cmd.before === 3)).toBe(true));
+        const histReq = pendingConversation.findLast(cmd => cmd.type === "history" && cmd.before === 3)!;
+        deliver({
+          roomId: "room-1", bindingId, sender: hostSessionId, recipient: sessionA1, requestId: histReq.requestId,
+          role: "record",
+          record: {
+            type: "history_page", parts: ["inlineImages"], messages: [olderMessage],
+            hasMore: true, oldestSeq: 2, before: 3,
+          },
+        });
+        await loading;
+      });
+      expect(controller.messagesByRoom["room-1"]?.map(m => m.seq)).toEqual([2]);
+      expect(controller.historyByRoom["room-1"]?.atLatest).toBe(false);
+
+      // Persisted pagehide closes the transport; identity-owned paged-away history survives.
+      await act(async () => {
+        view.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }));
+      });
+      expect(controller.connection).toBe("closed");
+      expect(controller.messagesByRoom["room-1"]?.map(m => m.seq)).toEqual([2]);
+      expect(controller.historyByRoom["room-1"]?.atLatest).toBe(false);
+
+      // Persisted pageshow restarts the same session; same-owner Welcome retains the paged-away history window.
+      await act(async () => {
+        view.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+      });
+      const resumedSocket = FakeSocket.current;
+      expect(resumedSocket).not.toBe(firstSocket);
+      await act(async () => {
+        await resumedSocket.onopen?.();
+        resumedSocket.receive({
+          type: "welcome", ...PRODUCT_VERSION, credential: "cred-a", sessionId: sessionA2,
+          selfProfile: { id: userA, name: "Ada", avatar: null, version: profileVersion },
+          state: makeState(channelId, userA, sessionA2, "Ada"),
+        });
+      });
+      expect(controller.connection).toBe("connected");
+      expect(controller.messagesByRoom["room-1"]?.map(m => m.seq)).toEqual([2]);
+      expect(controller.historyByRoom["room-1"]?.atLatest).toBe(false);
+
+      // A Welcome for a different identity evicts the prior owner's history, readers, and playback overrides cleanly.
+      await act(async () => {
+        resumedSocket.receive({
+          type: "welcome", ...PRODUCT_VERSION, credential: "cred-b", sessionId: sessionB,
+          selfProfile: { id: userB, name: "Bea", avatar: null, version: profileVersion },
+          state: makeState(channelId, userB, sessionB, "Bea"),
+        });
+      });
+      expect(controller.messagesByRoom["room-1"]).toBeUndefined();
+      expect(controller.historyByRoom["room-1"]).toBeUndefined();
+      expect(controller.voicePlaybackByUser.size).toBe(0);
+      expect(controller.readByRoom["room-1"]).toBe(10);
     } finally {
-      session.close();
+      await act(async () => { root.unmount(); });
+      initial.close();
+      vi.unstubAllGlobals();
     }
   });
 

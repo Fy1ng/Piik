@@ -20,6 +20,7 @@ const OUTPUT_FRAMES: usize = 2;
 struct State {
     stop: bool,
     done: bool,
+    #[cfg(feature = "capture")]
     limitation: Option<crate::capture::adaptation::LimitationDurations>,
     #[cfg(any(target_os = "android", target_os = "macos"))]
     implementation: Option<EncoderImplementation>,
@@ -29,6 +30,7 @@ struct State {
     output: VecDeque<EncodedFrame>,
 }
 pub(super) struct Shared {
+    #[cfg(feature = "capture")]
     encoder: u64,
     name: &'static str,
     state: Mutex<State>,
@@ -42,6 +44,7 @@ pub(super) enum Work<Frame> {
     Frame(Frame, bool),
 }
 impl Shared {
+    #[cfg(feature = "capture")]
     pub(super) fn publish_limitation(&self, policy: &crate::capture::adaptation::QualityPolicy) {
         self.state.lock().unwrap().limitation = Some(policy.limitation());
     }
@@ -55,6 +58,7 @@ impl Shared {
     }
     fn new(name: &'static str) -> Self {
         Self {
+            #[cfg(feature = "capture")]
             encoder: super::adaptation::next_encoder_id(),
             name,
             // An encoding begins with a keyframe.
@@ -152,6 +156,7 @@ impl Shared {
 #[derive(Clone)]
 pub struct EncodingControl(Arc<Shared>);
 impl EncodingControl {
+    #[cfg(feature = "capture")]
     pub(crate) fn limitation_reader(&self) -> impl Fn() -> Option<crate::capture::adaptation::LimitationReading> + Send + Sync {
         let worker = Arc::downgrade(&self.0);
         move || {

@@ -175,6 +175,7 @@ impl Packetizer {
     }
 
     /// Audio sample positions own RTP spacing; capture time still owns the SR.
+    #[cfg(feature = "capture")]
     pub fn packetize_audio(
         &mut self,
         bytes: Vec<u8>,

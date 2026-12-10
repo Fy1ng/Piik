@@ -434,6 +434,7 @@ fn floor_codecs() -> anyhow::Result<Vec<VideoCodec>> {
 }
 
 pub fn video_codecs() -> anyhow::Result<Vec<VideoCodec>> {
+    #[cfg_attr(not(feature = "capture"), allow(unused_mut))]
     let mut codecs = floor_codecs()?;
     #[cfg(feature = "capture")]
     if !codecs.is_empty() {
@@ -584,6 +585,7 @@ impl AudioProcess {
     }
 }
 
+#[cfg(feature = "capture")]
 #[derive(Debug)]
 pub(crate) enum AudioScope {
     Off,
@@ -592,6 +594,7 @@ pub(crate) enum AudioScope {
     RenderEndpoint(String),
 }
 
+#[cfg(feature = "capture")]
 impl AudioScope {
     pub(crate) fn from_request(
         target: &Target,
@@ -656,6 +659,7 @@ impl Target {
         self
     }
 
+    #[cfg(any(feature = "capture", test))]
     pub(crate) fn screen_source(&self) -> piik_core::wire::ScreenSource {
         let named = self.kind == TargetKind::Window
             || (cfg!(target_os = "windows") && self.kind == TargetKind::Display);
@@ -666,6 +670,7 @@ impl Target {
         }
     }
 
+    #[cfg(any(feature = "capture", test))]
     pub(crate) fn same_source(&self, other: &Self) -> bool {
         self.kind == other.kind
             && self.source_id == other.source_id

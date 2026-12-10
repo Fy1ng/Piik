@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use piik_core::wire::ReplyResult;
 use piik_core::{
     wire::{AudienceState, Event, PublicationAudience, Request, RoomAccess, Snapshot},

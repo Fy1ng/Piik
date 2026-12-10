@@ -38,7 +38,7 @@ type Reply = oneshot::Sender<Result<Value, String>>;
 const PAGE_PLAYER: &str = include_str!("page-player.js");
 const MAX_PAGE_VIEWS: usize = 64;
 const MAX_PENDING_POPUPS: usize = 64;
-const MAX_CANDIDATE_RESOURCE_BYTES: usize = 4096;
+const MAX_CANDIDATE_RESOURCE_BYTES: usize = piik_core::wire::WATCH_URL_BYTES;
 #[derive(Deserialize)]
 struct Message {
     document: Uuid,

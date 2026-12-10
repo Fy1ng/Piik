@@ -462,6 +462,7 @@ impl Driver {
         let plans = self.bandwidth_plans(Instant::now());
         let copies = self.screen_copy_limits(&plans);
         let missed = tokio::time::Instant::now() >= next_due;
+        #[cfg_attr(not(feature = "capture"), allow(unused_mut))]
         let mut windows = self.limited_readings.report_window(now, copies, missed);
         #[cfg(feature = "capture")]
         self.encoder_windows(&plans, &mut windows);

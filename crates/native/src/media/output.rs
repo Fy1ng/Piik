@@ -577,6 +577,7 @@ impl Output {
         }
         input.resume_ordinary(Some(&feed));
     }
+    #[cfg(feature = "capture")]
     pub fn same_picture_candidates(&self, source: &Source) -> bool {
         self.encoder_formats.iter().copied().filter(|codec| codec.is_picture_candidate())
             .eq(source.picture_candidates())

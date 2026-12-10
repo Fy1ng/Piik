@@ -1,5 +1,5 @@
 import { anySignal } from "../lib/abort-signal";
-import { read_window } from "../../../crates/browser/pkg/piik_browser";
+import { range_bytes, read_window } from "../../../crates/browser/pkg/piik_browser";
 
 export interface WatchByteResult {
   mimeType: string;
@@ -136,7 +136,7 @@ export async function openWatchResource(resourceId: string, read: WatchByteReade
         if (result.bytes.byteLength > length || (result.totalSize !== null && (!Number.isSafeInteger(result.totalSize) || result.totalSize < 0))) throw new Error("watch_media_failed");
         if (advertisedSize !== null && result.totalSize !== advertisedSize) throw new Error("watch_media_changed");
         advertisedSize = result.totalSize;
-        const reply = { id: data.id, size: advertisedSize, mimeType: result.mimeType, window: read_window() };
+        const reply = { id: data.id, size: advertisedSize, mimeType: result.mimeType, window: read_window(), chunkSize: range_bytes() };
         if (data.type === "stat") port.postMessage(reply);
         else {
           const bytes = new Uint8Array(result.bytes).buffer;

@@ -251,6 +251,7 @@ pub(crate) fn video_admission(sample: VideoAdmission) {
 
 /// Samples complete encoded input access units admitted after RTP depacketization
 /// and codec recovery filtering, before downstream media processing.
+#[cfg(feature = "capture")]
 pub(crate) fn video_input_admission(source: Uuid, admitted_video_aus: u64, phase: &str) {
     if let Some(buffer) = RECORDER.0.lock().unwrap().buffer.as_mut() {
         let fact = serde_json::json!({

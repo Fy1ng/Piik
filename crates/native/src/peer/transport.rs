@@ -183,6 +183,7 @@ pub(crate) struct Transport {
     pub(super) instance: Uuid,
     tx: mpsc::Sender<Command>,
 }
+#[cfg(any(feature = "capture", test))]
 pub(crate) struct AcceptedInput {
     pub answer: String,
     pub transport: Transport,
@@ -191,6 +192,7 @@ pub(crate) struct AcceptedInput {
 }
 enum EventTarget {
     Peer(mpsc::Sender<Event>),
+    #[cfg(any(feature = "capture", test))]
     Local {
         tracks: mpsc::Sender<Track>,
         ended: watch::Sender<Option<Result<(), String>>>,
@@ -209,6 +211,7 @@ impl EventTarget {
                     return false;
                 }
             }
+            #[cfg(any(feature = "capture", test))]
             EventTarget::Local { tracks, ended } => match event {
                 Event::Track(_, track) => {
                     if tracks.try_send(track).is_err() {
@@ -231,7 +234,14 @@ impl EventTarget {
     }
 
     fn local(&self) -> bool {
-        matches!(self, Self::Local { .. })
+        #[cfg(any(feature = "capture", test))]
+        {
+            matches!(self, Self::Local { .. })
+        }
+        #[cfg(not(any(feature = "capture", test)))]
+        {
+            false
+        }
     }
 }
 fn transport_codecs(local_input: bool, can_derive_h264: bool) -> str0m::format::CodecConfig {
@@ -293,6 +303,7 @@ fn transport_codecs(local_input: bool, can_derive_h264: bool) -> str0m::format::
     );
     codecs
 }
+#[cfg(any(feature = "capture", test))]
 fn validate_local_offer(offer: &SdpOffer) -> Result<()> {
     let mut video = 0;
     let mut audio = 0;
@@ -923,6 +934,7 @@ impl Runtime {
         )
         .await
     }
+    #[cfg(any(feature = "capture", test))]
     pub async fn accept_local_input(&self, offer: &str) -> Result<AcceptedInput> {
         let parsed = SdpOffer::from_sdp_string(offer)?;
         validate_local_offer(&parsed)?;
@@ -1536,6 +1548,7 @@ impl Transport {
         })
         .await
     }
+    #[cfg(any(feature = "capture", test))]
     pub async fn accept(&self, kind: String, sdp: String) -> Result<Option<Description>> {
         self.accept_flows(kind, sdp, HashMap::new()).await
     }
@@ -2431,6 +2444,7 @@ impl Engine {
         self.udp_send_failures
             .flush((!self.events.local()).then_some(self.handle.pair));
         self.tracks.clear();
+        #[cfg(any(feature = "capture", test))]
         if let EventTarget::Local { ended, .. } = &self.events {
             let unfinished = ended.borrow().is_none();
             if unfinished {
@@ -2790,6 +2804,7 @@ impl Engine {
                 } else {
                     // A remote DCEP open is announced once. Reset an unclaimed stream
                     // so its creator observes closure and can reopen the lane.
+                    #[cfg_attr(not(any(feature = "capture", test)), allow(irrefutable_let_patterns))]
                     let EventTarget::Peer(events) = &self.events else {
                         self.rtc.direct_api().close_data_channel(id);
                         return;

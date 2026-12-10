@@ -146,6 +146,7 @@ impl FrameDropper {
         }
         self.was_below_max = self.accumulator < self.accumulator_max;
     }
+    #[cfg(feature = "capture")]
     pub fn should_drop_at_rate(&mut self, target_kbps: f32, fps: f32) -> bool {
         self.set_rates(target_kbps, fps);
         self.leak(fps.round() as u32);

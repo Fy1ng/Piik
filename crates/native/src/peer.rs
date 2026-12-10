@@ -5,10 +5,12 @@ use crate::{
     byte_delivery::Delivery,
     data::{self, DataLink, Lane},
     media::{
-        supported, MediaKind, Output, OutputStreams, Relay, RtpCodec, Source, SourceFeed,
+        MediaKind, Output, OutputStreams, Relay, RtpCodec, Source, SourceFeed,
         SourceOrigin, TrackKey,
     },
 };
+#[cfg(feature = "capture")]
+use crate::media::supported;
 use anyhow::{anyhow, Context, Result};
 use futures_util::StreamExt;
 use piik_core::file_room::FilePlan;
@@ -74,6 +76,7 @@ impl ExternalControl {
     pub fn unsupported_video_format(&self) -> Option<UnsupportedVideoFormat> {
         self.1.get().copied()
     }
+    #[cfg(feature = "capture")]
     fn record_failure(&self, error: &anyhow::Error) {
         if let Some(crate::media::UnsupportedH264Format([profile_idc, constraint_flags, level_idc])) =
             error.downcast_ref::<crate::media::UnsupportedH264Format>()
@@ -97,6 +100,7 @@ impl ExternalControl {
     pub fn is_stopped(&self) -> bool {
         self.0.borrow().is_some()
     }
+    #[cfg(feature = "capture")]
     fn retire(&self) {
         self.0.send_replace(Some("room_unavailable"));
     }
@@ -439,6 +443,7 @@ impl LocalProducer {
             Self::External(value) => value.stop(),
         }
     }
+    #[cfg(feature = "capture")]
     fn retire(&self) {
         match self {
             Self::Capture(value) => value.producer.control.stop(),
@@ -649,7 +654,7 @@ enum Input {
     #[cfg(feature = "capture")]
     AttachRetained(RetainedCaptures, Uuid, CaptureScope, oneshot::Sender<Result<()>>),
     ObservePreparation(PreparationUpdates),
-    #[cfg(test)]
+    #[cfg(all(test, feature = "capture"))]
     BlockOutput(Command, oneshot::Sender<()>),
     #[cfg(all(test, feature = "capture"))]
     InstallReadyPool(Uuid, mpsc::Sender<UdpSignal>, JoinHandle<Result<preparation::Prepared>>, oneshot::Sender<()>),
@@ -758,6 +763,7 @@ struct InstalledSource {
     replaced: bool,
     forwardable: Option<(Uuid, Uuid)>,
 }
+#[cfg_attr(not(feature = "capture"), allow(dead_code))]
 pub(crate) enum InitialMedia {
     AttachedVideo,
     Rtp(Vec<rtp::Packet>),
@@ -1278,7 +1284,7 @@ impl NativePeers {
                             d.preparings.insert(id, pending);
                             let _ = installed.send(());
                         }
-                        #[cfg(test)]
+                        #[cfg(all(test, feature = "capture"))]
                         Turn::Input(Input::BlockOutput(command, blocked)) => {
                             let mut send = std::pin::pin!(d.send(command));
                             std::future::poll_fn(|cx| {
@@ -1546,7 +1552,7 @@ impl NativePeers {
             .await?;
         Ok(rx.await?)
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "capture"))]
     pub(crate) async fn block_output_for_test(&self, command: Command) -> Result<()> {
         let (ready, blocked) = oneshot::channel();
         self.input.send(Input::BlockOutput(command, ready)).await?;
@@ -1616,6 +1622,7 @@ impl NativePeers {
         })
     }
 }
+#[cfg(any(feature = "capture", test))]
 pub(crate) fn codec() -> RtpCodec {
     RtpCodec {
         mime_type: "audio/opus".into(),

@@ -239,7 +239,7 @@ impl Patch {
             || self.position.is_some_and(|v| !v.is_finite() || v < 0.)
             || self
                 .rate
-                .is_some_and(|v| !v.is_finite() || v <= 0. || v > 16.)
+                .is_some_and(|v| !v.is_finite() || v <= 0. || v > piik_core::wire::WATCH_RATE_LIMIT)
         {
             bail!("invalid_watch_playback");
         }
@@ -283,7 +283,7 @@ impl MediaState {
     }
 }
 pub fn valid_url(value: &str) -> bool {
-    value.len() <= 4096
+    value.len() <= piik_core::wire::WATCH_URL_BYTES
         && url::Url::parse(value).ok().is_some_and(|url| {
             matches!(url.scheme(), "http" | "https")
                 && url.host_str().is_some()
@@ -293,6 +293,7 @@ pub fn valid_url(value: &str) -> bool {
 }
 #[derive(Clone)]
 pub struct Events {
+    #[cfg(all(target_os = "windows", feature = "capture"))]
     pub(crate) origin: String,
     queue: mpsc::Sender<ControlEvent>,
     overflow: watch::Sender<bool>,
@@ -414,10 +415,13 @@ impl Connection {
         origin: String,
     ) -> Self {
         let (overflow, failed) = watch::channel(false);
+        #[cfg(not(all(target_os = "windows", feature = "capture")))]
+        let _ = origin;
         Self {
             owner: Uuid::new_v4(),
             dispatch,
             events: Events {
+                #[cfg(all(target_os = "windows", feature = "capture"))]
                 origin,
                 queue: events,
                 overflow,

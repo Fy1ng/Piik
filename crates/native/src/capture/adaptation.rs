@@ -232,7 +232,7 @@ pub(crate) struct LimitationReading {
 }
 
 /// Identifies one record writer across replacement encodings and supervised child restarts.
-#[cfg(any(feature = "capture", test))]
+#[cfg(feature = "capture")]
 pub(super) fn next_encoder_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);

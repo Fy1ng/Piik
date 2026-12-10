@@ -321,6 +321,7 @@ impl H264Sps {
         anyhow::bail!("initial H264 access unit requires SPS and PPS before IDR")
     }
 
+    #[cfg(any(feature = "capture", test))]
     pub fn access_unit(&mut self, bytes: &[u8]) -> Result<()> {
         // Annex B escapes start codes inside NAL payloads. Both three- and
         // four-byte delimiters contain this suffix; only the SPS prefix is needed.
@@ -361,6 +362,7 @@ pub(crate) enum SourceOrigin {
     #[cfg(any(feature = "capture", test))]
     Local,
     #[cfg(any(feature = "capture", test))]
+    #[cfg_attr(not(feature = "capture"), allow(dead_code))]
     Capture(Arc<[crate::capture::VideoCodec]>),
 }
 #[derive(Clone)]
@@ -405,6 +407,7 @@ impl Source {
         }
     }
 
+    #[cfg(feature = "capture")]
     pub(crate) fn picture_candidates(&self) -> impl Iterator<Item = crate::capture::VideoCodec> + '_ {
         self.encoder_candidates().iter().copied().filter(|codec| codec.is_picture_candidate())
     }
@@ -501,6 +504,7 @@ impl<const N: usize> Default for Rate<N> {
     }
 }
 impl<const N: usize> Rate<N> {
+    #[cfg(any(feature = "capture", test))]
     fn observing(&mut self, active: bool, now: Instant) {
         if active {
             self.start.get_or_insert(now);

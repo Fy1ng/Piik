@@ -46,11 +46,12 @@ async function serve(event, url) {
     const match = range && /^bytes=(\d*)-(\d*)$/.exec(range);
     let start = match && match[1] ? Number(match[1]) : 0;
     const requestedEnd = match && match[2] ? Number(match[2]) : Infinity;
-    const chunkSize = 65536;
-    const length = Math.min(chunkSize, requestedEnd - start + 1, Number.MAX_SAFE_INTEGER - start);
+    const initialChunkSize = 65536;
+    const length = Math.min(initialChunkSize, requestedEnd - start + 1, Number.MAX_SAFE_INTEGER - start);
     const prefix = event.request.method === "GET" && (!range || match?.[1]) && Number.isSafeInteger(start) && length > 0;
     const first = await rpc(prefix ? { type: "read", offset: start, length } : { type: "stat" });
     const { size, mimeType, window } = first;
+    const chunkSize = Number.isSafeInteger(first.chunkSize) && first.chunkSize > 0 ? first.chunkSize : initialChunkSize;
     if (!Number.isSafeInteger(size) || size < 0 || typeof mimeType !== "string") throw new Error("watch_media_failed");
     let end = size - 1;
     const headers = { "Content-Type": mimeType, "Accept-Ranges": "bytes", "Cache-Control": "no-store" };

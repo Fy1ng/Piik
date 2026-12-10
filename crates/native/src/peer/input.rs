@@ -96,6 +96,7 @@ impl Inputs {
         Ok(Some((source, state)))
     }
 
+    #[cfg(any(feature = "capture", test))]
     fn observe_presence(&mut self, publication: Uuid, state: watch::Receiver<crate::input::SourceView>) {
         self.presence.push(Box::pin(futures_util::stream::unfold(
             (state, true), move |(mut state, first)| async move {

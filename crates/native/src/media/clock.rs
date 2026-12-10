@@ -1,5 +1,6 @@
 //! A local monotonic coordinate for one source, paired with its own NTP clock.
 use super::SourceReport;
+#[cfg(any(feature = "capture", test))]
 use rtc_shared::time::SystemInstant;
 use std::{
     sync::{Arc, Mutex},
@@ -20,6 +21,7 @@ pub(crate) struct SourceTime {
     clock: Arc<Clock>,
 }
 enum Clock {
+    #[cfg(any(feature = "capture", test))]
     Local(SystemInstant),
     Incoming {
         anchor: Mutex<(u32, Instant)>,
@@ -31,6 +33,7 @@ enum Clock {
     },
 }
 impl SourceTime {
+    #[cfg(any(feature = "capture", test))]
     pub fn local(epoch: Instant, clock: SystemInstant) -> Self {
         Self {
             epoch,
@@ -82,6 +85,7 @@ impl SourceTime {
     pub fn presentation(&self, timestamp: u32) -> Instant {
         let anchor = match &*self.clock {
             Clock::Incoming { anchor, .. } | Clock::Layer { anchor, .. } => anchor,
+            #[cfg(any(feature = "capture", test))]
             Clock::Local(_) => unreachable!(),
         };
         let mut anchor = anchor.lock().unwrap();
@@ -99,6 +103,7 @@ impl SourceTime {
     /// correlation at transport admission, just as the raw audio path does.
     pub fn projected(&self, at: Instant) -> Option<(Instant, u64)> {
         match &*self.clock {
+            #[cfg(any(feature = "capture", test))]
             Clock::Local(clock) => Some((at, clock.ntp(at))),
             Clock::Layer { source, .. } => source.projected(at),
             Clock::Incoming { anchor, report } => {

@@ -2626,7 +2626,7 @@ async fn capture_targets(windows: Option<&page::Dispatcher>) -> Result<Value> {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", any(feature = "capture", test)))]
 async fn capture_audio_groups(sources: Vec<Target>, windows: &page::Dispatcher) -> Vec<Value> {
     let mut catalog = Vec::with_capacity(sources.len());
     for source in sources {

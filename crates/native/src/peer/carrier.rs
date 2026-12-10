@@ -185,7 +185,7 @@ impl Driver {
         let Some(source) = self.sources.get(&source) else {
             return false;
         };
-        let Some((upstream, input, target_page, target_flow)) = self.carrier_page(source) else {
+        let Some((_, _, target_page, target_flow)) = self.carrier_page(source) else {
             return false;
         };
         (page, flow) == (target_page, target_flow) && self.live_carrier(source, video).is_some()

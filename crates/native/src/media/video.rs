@@ -335,6 +335,7 @@ impl Video {
     pub fn floor(&self, now: Instant) -> Option<u64> {
         self.rates(now).floor()
     }
+    #[cfg(feature = "capture")]
     pub(super) fn observe_rate(&self, active: bool, now: Instant) {
         self.0.rate.lock().unwrap().observing(active, now);
     }
@@ -384,6 +385,7 @@ impl Video {
         outputs.retain(|output| output.strong_count() > 0);
         outputs.iter().filter_map(Weak::upgrade).collect()
     }
+    #[cfg(any(feature = "capture", test))]
     pub fn needed(&self) -> bool {
         self.inputs().iter().any(|input| input.needs(self))
     }
@@ -647,6 +649,7 @@ impl Input {
     pub(crate) fn wants_picture(&self) -> bool {
         self.state.lock().unwrap().trial.is_some()
     }
+    #[cfg(feature = "capture")]
     pub(super) fn accepts_picture_family(&self, codec: &RtpCodec) -> bool {
         match &self.state.lock().unwrap().trial {
             Some(PictureTrial::Pending(None)) => codec.is_picture_family(),
@@ -661,6 +664,7 @@ impl Input {
         self.carrier_supply
     }
 
+    #[cfg(feature = "capture")]
     pub(super) fn is_optional_trial(&self) -> bool {
         matches!(self.state.lock().unwrap().trial, Some(PictureTrial::Pending(_)))
     }
@@ -757,6 +761,7 @@ impl Input {
         let state = self.state.lock().unwrap();
         !state.active || state.waiting_keyframe
     }
+    #[cfg(any(feature = "capture", test))]
     pub fn select(self: &Arc<Self>, video: &Video, required: bool) -> Result<()> {
         self.select_temporal(video, required, None)
     }
@@ -1277,6 +1282,7 @@ impl Input {
             notified.await;
         }
     }
+    #[cfg(any(feature = "capture", test))]
     pub(super) fn needs(&self, video: &Video) -> bool {
         let state = self.state.lock().unwrap();
         state.active
@@ -1286,6 +1292,7 @@ impl Input {
     }
     /// Apply a failed encoding at the same lock that commits an IDR handoff.
     /// Optional upgrades keep their incumbent; required allocations cannot.
+    #[cfg(any(feature = "capture", test))]
     pub fn failed(&self, video: &Video) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.closed {

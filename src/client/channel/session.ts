@@ -4479,9 +4479,15 @@ export class ChannelSession {
     socket?.close();
     this.rejectRequests("closed");
     this.outgoingMessages.clear();
+    this.readers.clear();
+    this.historyOwner = undefined;
     this.releaseSessionResources();
     this.conversation.close();
     this.profileLoads.clear(); this.missingProfiles.clear();
-    this.patch({ connection: "closed", state: null, sessionId: null, self: null, profiles: new Map(), refusedInvitation: undefined });
+    this.patch({
+      connection: "closed", state: null, sessionId: null, self: null, profiles: new Map(), refusedInvitation: undefined,
+      messagesByRoom: {}, historyByRoom: {}, historyChangesByRoom: {}, readByRoom: {},
+      sourceReactions: new Map(), voicePlaybackByUser: new Map(), roomOpenFailures: new Map(),
+    });
   }
 }

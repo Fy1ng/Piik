@@ -304,6 +304,178 @@ async fn changing_native_limit_rechecks_a_file_relay_and_reports_one_refusal() -
 }
 
 #[tokio::test]
+async fn same_seq_reallocation_after_positive_decrease_retires_stale_page_split() -> Result<()> {
+    use piik_core::forwarding::{ForwardingBudget, ForwardingKind};
+    use piik_core::wire::{FlowBinding, LinkedForwarding, PairInfo, PublicationInfo};
+
+    let mut core = CoreBurst::new()?;
+    let mut base = core.recovery()?.into_iter().find_map(|event| match event {
+        Event::Welcome { state, .. } => Some(state),
+        _ => None,
+    }).context("missing current Welcome")?;
+    let page = Uuid::new_v4();
+    let peer_a = Uuid::new_v4();
+    let peer_b = Uuid::new_v4();
+    let speaker = Uuid::new_v4();
+    let pub_a = Uuid::new_v4();
+    let pub_x = Uuid::new_v4();
+    let pub_y = Uuid::new_v4();
+    let pub_own = Uuid::new_v4();
+    let flow_a = Uuid::new_v4();
+    let flow_x = Uuid::new_v4();
+    let flow_y = Uuid::new_v4();
+    let flow_own = Uuid::new_v4();
+    let room_id = core.room_ids[0].clone();
+    base.publications = vec![
+        PublicationInfo { id: pub_a, session_id: speaker, kind: Kind::Voice, room_id: room_id.clone(), user_id: speaker, paused: false, screen: None, video_settings: None, audience: vec![] },
+        PublicationInfo { id: pub_x, session_id: speaker, kind: Kind::Voice, room_id: room_id.clone(), user_id: speaker, paused: false, screen: None, video_settings: None, audience: vec![] },
+        PublicationInfo { id: pub_y, session_id: speaker, kind: Kind::Voice, room_id: room_id.clone(), user_id: speaker, paused: false, screen: None, video_settings: None, audience: vec![] },
+        PublicationInfo { id: pub_own, session_id: page, kind: Kind::Voice, room_id: room_id.clone(), user_id: core.user, paused: false, screen: None, video_settings: None, audience: vec![] },
+    ];
+    let make_pair = |peer_id: Uuid, outgoing: Vec<FlowBinding>| PairInfo {
+        id: Uuid::new_v4(), udp_preparation: None, peer_id, can_receive_video_layers: true,
+        rooms: vec![room_id.clone()], outgoing, incoming: vec![],
+    };
+    let contrib = |id: Uuid, publication_id: Uuid, selected: bool| FlowBinding {
+        id, publication_id, input_flow_id: Some(Uuid::new_v4()), selected, presentation: false,
+    };
+    let own = FlowBinding { id: flow_own, publication_id: pub_own, input_flow_id: None, selected: false, presentation: false };
+    let seq0_decision = LinkedForwarding {
+        screen: None,
+        app_session_id: core.session,
+        limit_seq: 0,
+        limit: Some(2),
+        admitted: [(ForwardingKind::Voice, peer_a), (ForwardingKind::Voice, peer_b)].into(),
+        group_admitted: [
+            (page, ForwardingKind::Voice, peer_a),
+            (page, ForwardingKind::Voice, peer_b),
+        ].into(),
+        group_selected: [(ForwardingKind::Voice, peer_a)].into(),
+        wake: Default::default(),
+    };
+
+    let mut native_seq0 = base.clone();
+    native_seq0.linked_forwarding = Some(seq0_decision.clone());
+    let mut native = session(&mut core, native_seq0.clone());
+    let directory = tempfile::tempdir()?;
+    let (relay_tx, relay_rx) = watch::channel(None);
+    native.hosting = Some(Hosting {
+        preparation: None, relay_capacity: Some(relay_tx), directory: directory.path().into(),
+        identity: (native_seq0.channel.id, core.user),
+        commands: mpsc::channel(1).1, ready: watch::channel(None).0, desktop: None,
+    });
+    native.forwarding_limit = Some(2);
+    let mut writer = RecordedSink::default();
+    native.state(native_seq0, &mut writer, BTreeSet::new()).await?;
+
+    // Page P initially admits A (voice) and B (X, Y) plus its own voice flow at limit 2 / seq 0.
+    let mut page_seq0 = base.clone();
+    page_seq0.linked_forwarding = Some(seq0_decision);
+    page_seq0.pairs = vec![
+        make_pair(peer_a, vec![contrib(flow_a, pub_a, true)]),
+        make_pair(peer_b, vec![contrib(flow_x, pub_x, false), contrib(flow_y, pub_y, false), own]),
+    ];
+    let mut page_budget = ForwardingBudget::new(false);
+    let mut initial_page = page_seq0.clone();
+    page_budget.apply_linked(page, Some(2), None, &mut initial_page);
+    let flows_for = |snap: &Snapshot, peer: Uuid| -> Vec<Uuid> {
+        snap.pairs.iter().filter(|p| p.peer_id == peer).flat_map(|p| p.outgoing.iter().map(|f| f.id)).collect()
+    };
+    ensure!(flows_for(&initial_page, peer_a) == vec![flow_a]);
+    ensure!(flows_for(&initial_page, peer_b) == vec![flow_x, flow_y, flow_own]);
+
+    // Step 1: Decrease 2 -> 1 locally retains A and withdraws B; min_valid_seq stays 0.
+    native.set_forwarding_limit(Some(1), Some(&mut writer)).await?;
+    let local_decrease = relay_rx.borrow().clone().context("missing local decrease state")?;
+    ensure!(local_decrease.seq == 1 && local_decrease.min_valid_seq == 0
+        && local_decrease.retained == Some([(page, ForwardingKind::Voice, peer_a)].into()));
+
+    // Step 2: First matching Domain confirmation at seq 1 keeps A uninterrupted and clears local_retained.
+    let mut confirmed_a = base.clone();
+    confirmed_a.linked_forwarding = Some(LinkedForwarding {
+        screen: None,
+        app_session_id: core.session,
+        limit_seq: 1,
+        limit: Some(1),
+        admitted: [(ForwardingKind::Voice, peer_a)].into(),
+        group_admitted: [(page, ForwardingKind::Voice, peer_a)].into(),
+        group_selected: [(ForwardingKind::Voice, peer_a)].into(),
+        wake: Default::default(),
+    });
+    native.state(confirmed_a, &mut writer, BTreeSet::new()).await?;
+    let after_confirm_a = relay_rx.borrow().clone().context("missing first confirmation state")?;
+    ensure!(after_confirm_a.seq == 1 && after_confirm_a.min_valid_seq == 0
+        && after_confirm_a.retained == Some([(page, ForwardingKind::Voice, peer_a)].into()));
+    ensure!(native.live.as_ref().unwrap().local_retained.is_none());
+    // An uninterrupted positive decrease retains A on a page that receives the seq 1 bridge update.
+    let mut page_uninterrupted = page_seq0.clone();
+    let mut uninterrupted_budget = ForwardingBudget::new(false);
+    uninterrupted_budget.apply_linked(page, Some(2), None, &mut page_seq0.clone());
+    uninterrupted_budget.apply_linked_retained(page, Some(1), Some(&after_confirm_a.local_forwarding()), &mut page_uninterrupted);
+    ensure!(flows_for(&page_uninterrupted, peer_a) == vec![flow_a],
+        "uninterrupted positive decrease must keep retained A");
+    ensure!(flows_for(&page_uninterrupted, peer_b) == vec![flow_own],
+        "uninterrupted positive decrease must withdraw B while preserving own flow");
+
+    // Step 3: A leaves; Domain reallocates the free slot at the SAME limit_seq == 1 to B,
+    // splitting X to page P and Y to App. Native must advance min_valid_seq to 1.
+    let mut reallocated_b = base.clone();
+    reallocated_b.linked_forwarding = Some(LinkedForwarding {
+        screen: None,
+        app_session_id: core.session,
+        limit_seq: 1,
+        limit: Some(1),
+        admitted: [(ForwardingKind::Voice, peer_b)].into(),
+        group_admitted: [
+            (page, ForwardingKind::Voice, peer_b),
+            (core.session, ForwardingKind::Voice, peer_b),
+        ].into(),
+        group_selected: Default::default(),
+        wake: Default::default(),
+    });
+    native.state(reallocated_b, &mut writer, BTreeSet::new()).await?;
+    let after_realloc = relay_rx.borrow().clone().context("missing reallocated state")?;
+    ensure!(after_realloc.seq == 1 && after_realloc.min_valid_seq == 1
+        && after_realloc.retained == Some([
+            (page, ForwardingKind::Voice, peer_b),
+            (core.session, ForwardingKind::Voice, peer_b),
+        ].into()));
+
+    // Slow page P missed all intermediate snapshots and bridge states: applying only this
+    // coalesced bridge update against P's stale seq 0 projection must retire X and Y while keeping own.
+    let mut coalesced_page = page_seq0.clone();
+    page_budget.apply_linked_retained(page, Some(1), Some(&after_realloc.local_forwarding()), &mut coalesced_page);
+    ensure!(flows_for(&coalesced_page, peer_a).is_empty(), "stale A send must retire");
+    ensure!(flows_for(&coalesced_page, peer_b) == vec![flow_own],
+        "stale seq 0 sends X and Y to B must both retire on same-seq reallocation while own flow survives");
+
+    // Step 4: Page P receives its own fresh seq 1 Domain snapshot granting only X to P (Y is on App).
+    let mut fresh_page = base.clone();
+    fresh_page.linked_forwarding = Some(LinkedForwarding {
+        screen: None,
+        app_session_id: core.session,
+        limit_seq: 1,
+        limit: Some(1),
+        admitted: [(ForwardingKind::Voice, peer_b)].into(),
+        group_admitted: [
+            (page, ForwardingKind::Voice, peer_b),
+            (core.session, ForwardingKind::Voice, peer_b),
+        ].into(),
+        group_selected: Default::default(),
+        wake: Default::default(),
+    });
+    fresh_page.pairs = vec![
+        make_pair(peer_b, vec![contrib(flow_x, pub_x, false), own]),
+    ];
+    page_budget.apply_linked(page, Some(1), Some(&after_realloc.local_forwarding()), &mut fresh_page);
+    ensure!(flows_for(&fresh_page, peer_b) == vec![flow_x, flow_own],
+        "page must resume only its fresh Domain-granted X (plus own flow) once seq 1 arrives");
+
+    native.release().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn capture_end_and_snapshot_preserve_a_pending_screen() -> Result<()> {
     use piik_core::wire::{PublicationInfo, Request};
 

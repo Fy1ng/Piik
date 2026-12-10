@@ -3755,7 +3755,8 @@ impl Session {
                         && live
                             .local_retained
                             .as_ref()
-                            .is_some_and(|local| !decision.group_admitted.is_subset(local))
+                            .or(live.confirmed_retained.as_ref())
+                            .is_some_and(|retained| !decision.group_admitted.is_subset(retained))
                     {
                         self.min_valid_seq = self.min_valid_seq.max(decision.limit_seq);
                     }

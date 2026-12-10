@@ -31,14 +31,14 @@ class FakeSocket {
   receive(event: object) { this.onmessage?.({ data: JSON.stringify(event) }); }
 }
 
-function stubStorage(initial: Record<string, string> = {}) {
+function stubStorage(initial: Record<string, string> = {}, href = "https://friends.example/") {
   const store = new Map(Object.entries(initial));
   const storage = {
     getItem: (key: string) => store.get(key) ?? null,
     setItem: (key: string, value: string) => { store.set(key, value); },
     removeItem: (key: string) => { store.delete(key); },
   };
-  vi.stubGlobal("location", new URL("https://friends.example/"));
+  vi.stubGlobal("location", new URL(href));
   vi.stubGlobal("localStorage", storage);
   vi.stubGlobal("sessionStorage", storage);
   vi.stubGlobal("history", { state: null, replaceState: vi.fn(), pushState: vi.fn() });
@@ -169,6 +169,163 @@ describe("App-default visible profile", () => {
         name: "Ada",
         avatar: samplePng,
       });
+    } finally { session.close(); }
+  });
+
+  test("delayed App-opened profile read waits past 400 ms on socket lifetime and aborts on close", async () => {
+    vi.useFakeTimers();
+    try {
+      stubStorage();
+      vi.spyOn(appLaunch, "clientRuntimePort").mockReturnValue(8793);
+      vi.spyOn(appLink, "discoverChannelAppHealth").mockResolvedValue({
+        service: "piik-channel-app", ...PRODUCT_VERSION, port: 8793, token: "approved-token",
+      });
+      let resolveProfile!: (value: appLink.AppDefaultProfile | null) => void;
+      let capturedSignal: AbortSignal | undefined;
+      vi.spyOn(appLink, "readAppDefaultProfile").mockImplementation((_health, signal) => {
+        capturedSignal = signal;
+        return new Promise(resolve => { resolveProfile = resolve; });
+      });
+
+      const session = new ChannelSession();
+      try {
+        session.start();
+        const opening = FakeSocket.current.onopen?.();
+        await vi.advanceTimersByTimeAsync(600);
+        expect(capturedSignal?.aborted).toBe(false);
+        expect(FakeSocket.current.sent).toHaveLength(0);
+        resolveProfile({ name: "Ada", avatar: samplePng });
+        await opening;
+        expect(FakeSocket.current.sent[0]).toMatchObject({ type: "join", name: "Ada", avatar: samplePng });
+      } finally { session.close(); }
+
+      // Closing the session while a first-entry lookup is pending aborts its signal without joining.
+      stubStorage();
+      let secondSignal: AbortSignal | undefined;
+      vi.spyOn(appLink, "readAppDefaultProfile").mockImplementation((_health, signal) => {
+        secondSignal = signal;
+        return new Promise(() => {});
+      });
+      const cancelled = new ChannelSession();
+      cancelled.start();
+      const pendingOpen = FakeSocket.current.onopen?.();
+      await vi.waitFor(() => expect(secondSignal).toBeDefined());
+      cancelled.close();
+      expect(secondSignal?.aborted).toBe(true);
+      expect(FakeSocket.current.sent.some(cmd => cmd.type === "join")).toBe(false);
+      void pendingOpen;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("manual updateProfile while deferred /profile GET is pending cancels adoption before channel ack", async () => {
+    stubStorage();
+    vi.spyOn(appLaunch, "clientRuntimePort").mockReturnValue(null);
+    let resolveProfile!: (value: appLink.AppDefaultProfile | null) => void;
+    let adoptionSignal: AbortSignal | undefined;
+    vi.spyOn(appLink, "readAppDefaultProfile").mockImplementation((_health, signal) => {
+      adoptionSignal = signal;
+      return new Promise(resolve => { resolveProfile = resolve; });
+    });
+    const session = new ChannelSession();
+    const channelId = crypto.randomUUID(), userId = crypto.randomUUID(), sessionId = crypto.randomUUID();
+    const state = {
+      channel: {
+        id: channelId, ownerId: userId, name: "Friends", icon: "couch",
+        roomCreationPolicy: "ordinary" as const, askUnnamedMemberName: false, hostingMode: "lightweight" as const,
+        historyWindow: 1000, userCount: 1, can: ["create_room"], managedRoomIds: [], removableRooms: [],
+        rooms: [{
+          id: "room-1", name: "Room 1", icon: "couch", creatorId: userId, access: "public" as const,
+          hasPassword: false, hidden: false, can: ["read"], voiceBitrate: DEFAULT_ROOM_VOICE_BITRATE,
+          relayCapacity: DEFAULT_RELAY_CAPACITY, relayOverride: null, participantSessionIds: [sessionId],
+          historyLineage: crypto.randomUUID(), lastMessageSeq: 0, fileActivity: [], available: true,
+          reading: true, capabilities: { attachments: true },
+        }],
+      },
+      users: [{ id: userId, name: "", version: profileVersion }],
+      sessions: [{ id: sessionId, userId, online: true, ...PRODUCT_VERSION }],
+      publications: [], voice: [], subscriptions: [], pairs: [], files: [],
+      watchActivities: [], watchSubscriptions: [], watchBytes: [], iceServers: [],
+      invitationOrigin: "https://friends.example",
+    };
+
+    try {
+      session.start();
+      const siteSocket = FakeSocket.current;
+      await siteSocket.onopen?.();
+      siteSocket.receive({
+        type: "welcome", ...PRODUCT_VERSION, credential: "fresh-cred", sessionId,
+        selfProfile: { id: userId, name: "", avatar: null, version: profileVersion },
+        state,
+      });
+      const activate = session.activateApp({
+        service: "piik-channel-app", ...PRODUCT_VERSION, port: 8793, token: "approved-token",
+      });
+      await vi.waitFor(() => expect(FakeSocket.current).not.toBe(siteSocket));
+      const appSocket = FakeSocket.current;
+      appSocket.onopen?.();
+      appSocket.receive({ id: appSocket.sent.at(-1)!.id, result: { sessionId: crypto.randomUUID() } });
+      await activate;
+      await vi.waitFor(() => expect(adoptionSignal).toBeDefined());
+
+      // Submit a manual edit while GET /profile is still pending and withhold the channel ack.
+      const manualEdit = session.updateProfile({ name: "Manual" });
+      expect(adoptionSignal?.aborted).toBe(true);
+      resolveProfile({ name: "Ada", avatar: samplePng });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const setProfileCalls = siteSocket.sent.filter(cmd => cmd.type === "set_profile");
+      expect(setProfileCalls).toHaveLength(1);
+      expect(setProfileCalls[0]).toMatchObject({ type: "set_profile", name: "Manual" });
+      siteSocket.receive({ type: "reply", requestId: setProfileCalls[0].requestId, result: { type: "done" } });
+      await manualEdit;
+    } finally { session.close(); }
+  });
+
+  test("existing unnamed owner entering via owner bootstrap without credential skips late guest adoption", async () => {
+    stubStorage({}, "https://friends.example/#owner=owner-bootstrap-key");
+    vi.spyOn(appLaunch, "clientRuntimePort").mockReturnValue(null);
+    const readDefault = vi.spyOn(appLink, "readAppDefaultProfile").mockResolvedValue({
+      name: "Ada", avatar: samplePng,
+    });
+    const session = new ChannelSession();
+    const channelId = crypto.randomUUID(), ownerId = crypto.randomUUID(), sessionId = crypto.randomUUID();
+    const state = {
+      channel: {
+        id: channelId, ownerId, name: "Friends", icon: "couch",
+        roomCreationPolicy: "ordinary" as const, askUnnamedMemberName: false, hostingMode: "lightweight" as const,
+        historyWindow: 1000, userCount: 1, can: ["create_room", "manage_site"], managedRoomIds: [], removableRooms: [],
+        rooms: [],
+      },
+      users: [{ id: ownerId, name: "", version: profileVersion }],
+      sessions: [{ id: sessionId, userId: ownerId, online: true, ...PRODUCT_VERSION }],
+      publications: [], voice: [], subscriptions: [], pairs: [], files: [],
+      watchActivities: [], watchSubscriptions: [], watchBytes: [], iceServers: [],
+      invitationOrigin: "https://friends.example",
+    };
+    try {
+      session.start();
+      const siteSocket = FakeSocket.current;
+      await siteSocket.onopen?.();
+      expect(siteSocket.sent[0]).toMatchObject({ type: "join", ownerKey: "owner-bootstrap-key" });
+      siteSocket.receive({
+        type: "welcome", ...PRODUCT_VERSION, credential: "owner-cred", sessionId,
+        selfProfile: { id: ownerId, name: "", avatar: null, version: profileVersion },
+        state,
+      });
+      const activate = session.activateApp({
+        service: "piik-channel-app", ...PRODUCT_VERSION, port: 8793, token: "approved-token",
+      });
+      await vi.waitFor(() => expect(FakeSocket.current).not.toBe(siteSocket));
+      const appSocket = FakeSocket.current;
+      appSocket.onopen?.();
+      appSocket.receive({ id: appSocket.sent.at(-1)!.id, result: { sessionId: crypto.randomUUID() } });
+      await activate;
+      await Promise.resolve();
+      expect(readDefault).not.toHaveBeenCalled();
+      expect(siteSocket.sent.some(cmd => cmd.type === "set_profile")).toBe(false);
     } finally { session.close(); }
   });
 

@@ -9,6 +9,7 @@ import { roomHostingNoteKey } from "../src/client/channel/components/ChannelRoom
 import { mountReactDOM } from "./fixtures/react-dom";
 import { useWatchSourceDialog } from "../src/client/channel/components/ChannelShareControl";
 import { ChannelVoiceDock } from "../src/client/channel/components/ChannelVoiceDock";
+import { ChannelForwardingSettingsForm } from "../src/client/channel/components/ChannelForwardingSettings";
 import { useChannelVoiceShortcuts } from "../src/client/channel/use-voice-shortcuts";
 import { channelConnectionGraph } from "../src/client/channel/components/channel-connection-data";
 import { sourceActionKey, WatchAddInterrupted, type ChannelController, type SourceTarget } from "../src/client/channel/types";
@@ -13281,25 +13282,32 @@ test("Linked App Off, split decrease, stale revival, bridge reconnect, and Auto 
     expect(filePeers()).toEqual([one, two]);
     expect(watchPeers()).toEqual([one, two]);
 
-    // 1. Sibling push: App broadcasts split-endpoint 2 -> 1 retaining only peer `two` while site is offline.
+    // 1. Sibling push: App broadcasts split-endpoint 2 -> 1 retaining only peer `two` for this page while site is offline.
     socket.close();
     expect(session.getSnapshot().connection).not.toBe("connected");
-    app.receive({ type: "relay_capacity", sessionId: helper, relayOverride: 1, seq: 1, retained: [["voice", two], ["file", two]] });
+    const step1Retained: [string, "voice" | "file" | "screen", string][] = [[sessionId, "voice", two], [sessionId, "file", two]];
+    app.receive({ type: "relay_capacity", sessionId: helper, relayOverride: 1, seq: 1, retained: step1Retained });
+    expect(session.getSnapshot().appForwarding).toEqual({ sessionId: helper, relayOverride: 1, seq: 1, retained: step1Retained });
     expect(outgoing()).toEqual([microphone.id, relays[1].id]);
     expect(filePeers()).toEqual([two]);
     expect(watchPeers()).toEqual([two]);
 
     // 2. Off (1 -> 0) via setAppRelayOverride while site signaling is down withdraws remaining third-party flows, keeping own mic.
-    const setting = { sessionId: helper, relayOverride: 1, seq: 1, retained: [["voice", two], ["file", two]] as ["voice" | "file" | "screen", string][] };
+    const setting = { sessionId: helper, relayOverride: 1, seq: 1, retained: step1Retained };
     const off = session.setAppRelayOverride(setting, 0);
     app.receive({ id: app.sent.at(-1)!.id, result: { sessionId: helper, relayOverride: 0, seq: 2, retained: [] } });
     await off;
+    expect(session.getSnapshot().appForwarding).toEqual({ sessionId: helper, relayOverride: 0, seq: 2, retained: [] });
     expect(outgoing()).toEqual([microphone.id]);
     expect(filePeers()).toEqual([]);
     expect(watchPeers()).toEqual([]);
 
-    // 3. Stale increase (0 -> 2) before Domain confirms keeps flows withdrawn even across bridge disconnect!
-    app.receive({ type: "relay_capacity", sessionId: helper, relayOverride: 2, seq: 3, retained: [] });
+    // 3. Stale increase (0 -> 2) before Domain confirms keeps flows withdrawn even across bridge disconnect,
+    // and sender-handoff (retained only for App, not this page) cannot revive page sends either!
+    app.receive({ type: "relay_capacity", sessionId: helper, relayOverride: 2, seq: 3, retained: [[helper, "voice", one], [helper, "voice", two]] });
+    expect(session.getSnapshot().appForwarding).toEqual({
+      sessionId: helper, relayOverride: 2, seq: 3, retained: [[helper, "voice", one], [helper, "voice", two]],
+    });
     app.close();
     expect(outgoing()).toEqual([microphone.id]);
     expect(filePeers()).toEqual([]);
@@ -13322,6 +13330,66 @@ test("Linked App Off, split decrease, stale revival, bridge reconnect, and Auto 
     expect(filePeers()).toEqual([one, two]);
     expect(watchPeers()).toEqual([one, two]);
   } finally { session.close(); }
+});
+
+test("open LinkedForwardingLimit panel updates value and pending status from App broadcasts while site signaling is down", async () => {
+  vi.spyOn(appLink, "discoverChannelAppHealth").mockResolvedValue({ service: "piik-channel-app", ...PRODUCT_VERSION, port: 8793, token: "approved" });
+  const { session, socket } = await setup(1000, false, "", true, ["first"]);
+  const { container, root } = mountReactDOM();
+  try {
+    const [sessionId, helper, userId] = Array.from({ length: 3 }, () => crypto.randomUUID());
+    const state = structuredClone(session.getSnapshot().state!);
+    state.channel.id = crypto.randomUUID();
+    state.channel.ownerId = state.users[0].id = userId;
+    state.sessions = [
+      { id: sessionId, userId, online: true, helperSessionId: helper, ...PRODUCT_VERSION },
+      { id: helper, userId, online: true, ...PRODUCT_VERSION },
+    ];
+    state.linkedForwarding = { appSessionId: helper, limitSeq: 0, limit: 2, admitted: [], wake: {} };
+    socket.receive({ type: "welcome", ...PRODUCT_VERSION, credential: "credential", sessionId, state });
+    const app = await startFixtureApp(session);
+    await app.onopen?.();
+    app.receive({ id: app.sent.at(-1)!.id, result: { sessionId: helper } });
+    app.receive({ type: "relay_capacity", sessionId: helper, relayOverride: 2, seq: 0, retained: [] });
+    await vi.waitFor(() => expect(session.getSnapshot()).toMatchObject({ appConnected: true }));
+
+    function Panel() {
+      const view = useSyncExternalStore(session.subscribe, session.getSnapshot);
+      const controller = {
+        ...view,
+        setForwardingLimit: session.setForwardingLimit,
+        appRelayCapacity: session.appRelayCapacity,
+        setAppRelayOverride: session.setAppRelayOverride,
+      } as unknown as ChannelController;
+      return createElement(ChannelForwardingSettingsForm, { channel: controller });
+    }
+    await act(async () => { root.render(createElement(Panel)); });
+    const text = () => container.textContent ?? "";
+    const awaiting = () => text().includes(en["room.relay.awaitingSite"]) || text().includes(zh["room.relay.awaitingSite"]);
+    expect(text()).toContain("2");
+    expect(awaiting()).toBe(false);
+
+    // Drop site signaling while keeping the panel open and the App bridge alive.
+    await act(async () => { socket.close(); });
+    expect(session.getSnapshot().connection).not.toBe("connected");
+
+    // Another page saves Off (seq 1): open panel must update both displayed value and awaitingSite.
+    await act(async () => {
+      app.receive({ type: "relay_capacity", sessionId: helper, relayOverride: 0, seq: 1, retained: [] });
+    });
+    expect(text()).toContain("0");
+    expect(awaiting()).toBe(true);
+
+    // Another page saves 2 (seq 2 > limitSeq 0): displayed value updates to 2 and awaitingSite stays visible.
+    await act(async () => {
+      app.receive({ type: "relay_capacity", sessionId: helper, relayOverride: 2, seq: 2, retained: [] });
+    });
+    expect(text()).toContain("2");
+    expect(awaiting()).toBe(true);
+  } finally {
+    await act(async () => { root.unmount(); });
+    session.close();
+  }
 });
 
 test.each(["watch", "voice", "voice and watch"])("live room interactions follow this page's %s across navigation until its last activity ends", async activity => {

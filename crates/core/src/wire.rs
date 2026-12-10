@@ -1499,7 +1499,7 @@ pub struct LinkedForwarding {
     pub limit: Option<u32>,
     pub admitted: BTreeSet<(crate::forwarding::ForwardingKind, Uuid)>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub group_admitted: BTreeSet<(crate::forwarding::ForwardingKind, Uuid)>,
+    pub group_admitted: BTreeSet<crate::forwarding::SenderSlot>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub group_selected: BTreeSet<(crate::forwarding::ForwardingKind, Uuid)>,
     pub wake: BTreeMap<crate::forwarding::ForwardingKind, u64>,

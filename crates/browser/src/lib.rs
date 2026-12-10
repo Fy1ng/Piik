@@ -523,14 +523,14 @@ impl ForwardingBudget {
             .as_deref()
             .map(parse::<piik_core::forwarding::LocalAppForwarding>)
             .transpose()?;
+        let session = Uuid::parse_str(session_id).map_err(|_| error("invalid_session"))?;
         let (capacity, commands) = if connected {
-            let session = Uuid::parse_str(session_id).map_err(|_| error("invalid_session"))?;
             (
                 self.0.capacity_updates(session, limit, &snapshot),
-                self.0.apply_linked(limit, local_app.as_ref(), &mut snapshot),
+                self.0.apply_linked(session, limit, local_app.as_ref(), &mut snapshot),
             )
         } else {
-            self.0.apply_linked_retained(limit, local_app.as_ref(), &mut snapshot);
+            self.0.apply_linked_retained(session, limit, local_app.as_ref(), &mut snapshot);
             (Vec::new(), Vec::new())
         };
         encode(&serde_json::json!({

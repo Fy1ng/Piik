@@ -901,6 +901,6 @@ fn linked_auto_projects_only_granted_third_party_contributions_to_app_not_browse
     assert!(page_lf.group_admitted.is_empty() && page_lf.group_selected.is_empty(),
         "Browser projection must never carry group candidate/selected rosters");
     // Only the 2 Auto-granted third-party screen recipients (not the 3rd ungranted candidate!) appear in group_admitted.
-    let screen_slots: BTreeSet<_> = app_lf.group_admitted.iter().filter(|(k, _)| *k == ForwardingKind::Screen).copied().collect();
+    let screen_slots: BTreeSet<_> = app_lf.group_admitted.iter().filter(|(_, k, _)| *k == ForwardingKind::Screen).copied().collect();
     assert_eq!(screen_slots.len(), 2, "only granted third-party Auto screen copies belong in group_admitted: {screen_slots:?}");
 }

@@ -67,12 +67,12 @@ export const nativeConnectionMetricsSchema = z.object({
 });
 /** SDK sample clocks belong to each Native connectionId, never Browser performance time. */
 export type NativeConnectionMetrics = z.infer<typeof nativeConnectionMetricsSchema>;
-const forwardingSlotSchema = z.tuple([z.enum(["file", "voice", "screen"]), z.uuid()]);
+const forwardingSenderSlotSchema = z.tuple([z.uuid(), z.enum(["file", "voice", "screen"]), z.uuid()]);
 const nativeRelayCapacitySchema = z.object({
   sessionId: z.uuid(),
   relayOverride: z.uint32().nullable(),
   seq: z.number().int().nonnegative(),
-  retained: z.array(forwardingSlotSchema).nullable(),
+  retained: z.array(forwardingSenderSlotSchema).nullable(),
 });
 export type NativeRelayCapacity = z.infer<typeof nativeRelayCapacitySchema>;
 const relayCapacityEventSchema = nativeRelayCapacitySchema.extend({

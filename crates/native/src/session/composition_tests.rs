@@ -231,7 +231,7 @@ async fn changing_native_limit_rechecks_a_file_relay_and_reports_one_refusal() -
         screen: None,
         app_session_id: core.session, limit_seq: 0, limit: Some(1),
         admitted: [(piik_core::forwarding::ForwardingKind::File, plan.downstream[0])].into(),
-        group_admitted: [(piik_core::forwarding::ForwardingKind::File, plan.downstream[0])].into(),
+        group_admitted: [(core.session, piik_core::forwarding::ForwardingKind::File, plan.downstream[0])].into(),
         group_selected: Default::default(),
         wake: Default::default(),
     });
@@ -257,13 +257,13 @@ async fn changing_native_limit_rechecks_a_file_relay_and_reports_one_refusal() -
     ensure!(published.session_id == core.session && published.relay_override == Some(0)
         && published.seq == 1 && published.retained == Some(BTreeSet::new()));
     let mut retained = raw.clone();
-    native.live.as_mut().unwrap().forwarding_budget.apply_linked_retained(Some(0), Some(&published.local_forwarding()), &mut retained);
+    native.live.as_mut().unwrap().forwarding_budget.apply_linked_retained(core.session, Some(0), Some(&published.local_forwarding()), &mut retained);
     ensure!(retained.files[0].downstream.is_empty() && retained.files[1].downstream == plan.downstream,
         "local forwarding did not stop before the site writer blocked");
     // A still-current but older shared grant must not reopen the withdrawn send.
     native.state(raw.clone(), &mut writer, BTreeSet::new()).await?;
     let mut replayed = raw.clone();
-    native.live.as_mut().unwrap().forwarding_budget.apply_linked_retained(Some(0), Some(&published.local_forwarding()), &mut replayed);
+    native.live.as_mut().unwrap().forwarding_budget.apply_linked_retained(core.session, Some(0), Some(&published.local_forwarding()), &mut replayed);
     ensure!(replayed.files[0].downstream.is_empty() && replayed.files[1].downstream == plan.downstream);
     native.live.as_mut().unwrap().room.disconnected();
     for capacity in [0, 2] {
@@ -282,9 +282,23 @@ async fn changing_native_limit_rechecks_a_file_relay_and_reports_one_refusal() -
     // Replaying raw (limit_seq 0) after 1 -> 0 -> 2 MUST NOT revive the withdrawn file relay!
     native.state(raw.clone(), &mut writer, BTreeSet::new()).await?;
     let mut after_stale = raw.clone();
-    native.live.as_mut().unwrap().forwarding_budget.apply_linked_retained(Some(2), Some(&raised.local_forwarding()), &mut after_stale);
+    native.live.as_mut().unwrap().forwarding_budget.apply_linked_retained(core.session, Some(2), Some(&raised.local_forwarding()), &mut after_stale);
     ensure!(after_stale.files[0].downstream.is_empty() && after_stale.files[1].downstream == plan.downstream);
     ensure!(native.live.as_ref().unwrap().room.snapshot.borrow().as_ref().unwrap().files[0].downstream == plan.downstream);
+    // Initial App projection lag: before Native has any matching LinkedForwarding snapshot,
+    // saving a positive limit (1) must publish conservative retained=Some({}) across all pages.
+    let mut lagging_raw = raw.clone();
+    lagging_raw.linked_forwarding = None;
+    native.live.as_mut().unwrap().local_retained = None;
+    native.live.as_mut().unwrap().confirmed_retained = None;
+    native.live.as_mut().unwrap().room.snapshot.send_replace(Some(lagging_raw.clone()));
+    native.live.as_mut().unwrap().room.retained_forwarding = Some(lagging_raw);
+    let (result, response) = oneshot::channel();
+    HostCommand::RelayCapacity { request: RelayCapacityRequest::Set { session_id: core.session, capacity: Some(1) }, result }
+        .unavailable(&mut native).await?;
+    let lagging_state = response.await?.map_err(anyhow::Error::msg)?;
+    ensure!(lagging_state.relay_override == Some(1) && lagging_state.retained == Some(BTreeSet::new()),
+        "positive limit without group projection must publish conservative empty retained set");
     native.release().await?;
     Ok(())
 }

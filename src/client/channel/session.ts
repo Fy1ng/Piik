@@ -225,6 +225,7 @@ export class ChannelSession {
     feedbackSound: readRoomPreferences("feedbackSound"),
     appConnected: false,
     forwardingLimit: -1,
+    appForwarding: null,
     browserScreenActive: false,
     ownedScreens: new Set(),
     nativeShares: [],
@@ -242,7 +243,6 @@ export class ChannelSession {
   private readonly readMarkers = new RoomReadMarkers();
   private socket: WebSocket | null = null;
   private forwardingBudget: ReturnType<ChannelConversation["forwardingBudget"]>;
-  private appForwarding?: NativeRelayCapacity;
   private limitedCopies: ReturnType<ChannelConversation["limitedCopies"]>;
   private limitedWatch?: { timer?: ReturnType<typeof setTimeout> };
   private screenCopyRead?: { pending: PendingScreenCopy | PendingScreenReference; controller: AbortController };
@@ -1017,12 +1017,12 @@ export class ChannelSession {
   }
 
   private rememberAppForwarding(next: NativeRelayCapacity): void {
-    const current = this.appForwarding;
+    const current = this.view.appForwarding;
     if (current && current.sessionId === next.sessionId && next.seq < current.seq) return;
     if (current && current.sessionId === next.sessionId && current.seq === next.seq
       && current.relayOverride === next.relayOverride
       && JSON.stringify(current.retained) === JSON.stringify(next.retained)) return;
-    this.appForwarding = next;
+    this.patch({ appForwarding: next });
     const { sessionId, self } = this.view, state = this.roomSnapshot;
     if (sessionId && self && state && state.linkedForwarding?.appSessionId === next.sessionId) {
       this.applyForwarding(sessionId, state, self.id);
@@ -1031,19 +1031,20 @@ export class ChannelSession {
 
   private applyForwarding(sessionId: string, state: ChannelSnapshot, userId: string | undefined): void {
     const connected = this.view.connection === "connected";
-    if (connected && this.appForwarding) {
+    if (connected && this.view.appForwarding) {
       const linked = state.linkedForwarding?.appSessionId;
-      if (linked && linked !== this.appForwarding.sessionId
-        || !linked && this.app?.admittedEndpoint !== this.appForwarding.sessionId) {
-        this.appForwarding = undefined;
+      if (linked && linked !== this.view.appForwarding.sessionId
+        || !linked && this.app?.admittedEndpoint !== this.view.appForwarding.sessionId) {
+        this.patch({ appForwarding: null });
       }
     }
-    const localApp = this.appForwarding && state.linkedForwarding?.appSessionId === this.appForwarding.sessionId
+    const appForwarding = this.view.appForwarding;
+    const localApp = appForwarding && state.linkedForwarding?.appSessionId === appForwarding.sessionId
       ? JSON.stringify({
-        appSessionId: this.appForwarding.sessionId,
-        limit: this.appForwarding.relayOverride,
-        seq: this.appForwarding.seq,
-        retained: this.appForwarding.retained,
+        appSessionId: appForwarding.sessionId,
+        limit: appForwarding.relayOverride,
+        seq: appForwarding.seq,
+        retained: appForwarding.retained,
       }) : undefined;
     const limit = this.view.forwardingLimit;
     const budget = this.forwardingBudget;
@@ -4404,7 +4405,7 @@ export class ChannelSession {
     this.offlineCandidates = [];
     this.forwardingBudget?.free();
     this.forwardingBudget = undefined;
-    if (!readmit) this.appForwarding = undefined;
+    if (!readmit && this.view.appForwarding !== null) this.patch({ appForwarding: null });
     clearTimeout(this.limitedWatch?.timer);
     this.limitedWatch = undefined;
     this.limitedCopies?.free();

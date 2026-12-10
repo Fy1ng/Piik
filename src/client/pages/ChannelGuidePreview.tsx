@@ -253,6 +253,7 @@ export function useChannelGuideSample({ multiRoom = false, multiVoice = false, s
     updateRoom: async (roomId: string, next: Partial<RoomSettings>) => { setSettingsByRoom(previous => ({ ...previous, [roomId]: { ...previous[roomId], ...next } })); received(); },
     deleteRoom: async () => { received(); return { dataRemoved: false }; },
     forwardingLimit, setForwardingLimit, appRelayCapacity,
+    appForwarding: { sessionId: appSessionId, relayOverride: appRelayLimit, seq: appRelaySeq, retained: appRelayLimit === 0 ? [] : null },
     screenBufferTargetMs, screenBufferStatus: null, setScreenBufferTarget,
     setAppRelayOverride: async (previous, capacity) => {
       const seq = Math.max(previous.seq, appRelaySeq) + 1;

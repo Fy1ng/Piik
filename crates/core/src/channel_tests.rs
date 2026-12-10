@@ -749,21 +749,21 @@ fn linked_forwarding_projects_group_state_only_to_app_and_converges_split_withdr
     page_snap.linked_forwarding.as_mut().unwrap().admitted = [(ForwardingKind::Voice, peer_a)].into();
     let app_lf = app_snap.linked_forwarding.as_mut().unwrap();
     app_lf.admitted = [(ForwardingKind::Voice, peer_b)].into();
-    app_lf.group_admitted = [(ForwardingKind::Voice, peer_a), (ForwardingKind::Voice, peer_b)].into();
+    app_lf.group_admitted = [(page, ForwardingKind::Voice, peer_a), (app, ForwardingKind::Voice, peer_b)].into();
     app_lf.group_selected = [(ForwardingKind::Voice, peer_b)].into();
 
     let mut app_budget = ForwardingBudget::default();
     let mut page_budget = ForwardingBudget::default();
-    app_budget.apply_linked(Some(2), None, &mut app_snap.clone());
-    page_budget.apply_linked(Some(2), None, &mut page_snap.clone());
+    app_budget.apply_linked(app, Some(2), None, &mut app_snap.clone());
+    page_budget.apply_linked(page, Some(2), None, &mut page_snap.clone());
 
     let retained = shrink_retained(Some(1), None, app_snap.linked_forwarding.as_ref());
-    assert_eq!(retained, Some([(ForwardingKind::Voice, peer_b)].into()));
+    assert_eq!(retained, Some([(app, ForwardingKind::Voice, peer_b)].into()));
     let local = LocalAppForwarding { app_session_id: app, limit: Some(1), seq: 1, retained };
     let mut app_after = app_snap.clone();
     let mut page_after = page_snap.clone();
-    app_budget.apply_linked_retained(Some(1), Some(&local), &mut app_after);
-    page_budget.apply_linked_retained(None, Some(&local), &mut page_after);
+    app_budget.apply_linked_retained(app, Some(1), Some(&local), &mut app_after);
+    page_budget.apply_linked_retained(page, None, Some(&local), &mut page_after);
     assert_eq!(app_after.pairs.iter().find(|p| p.peer_id == peer_b).unwrap().outgoing, [flow_b]);
     assert!(page_after.pairs.iter().find(|p| p.peer_id == peer_a).unwrap().outgoing.is_empty(),
         "Browser must withdraw unselected PeerA when App selects PeerB");

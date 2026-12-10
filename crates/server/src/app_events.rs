@@ -231,9 +231,9 @@ mod tests {
                     session_id: publication_id,
                     relay_override: Some(1),
                     seq: 2,
-                    retained: Some([(piik_core::forwarding::ForwardingKind::Voice, capture_id)].into()),
+                    retained: Some([(publication_id, piik_core::forwarding::ForwardingKind::Voice, capture_id)].into()),
                 }),
-                r#"{"relayOverride":1,"retained":[["voice","00000000-0000-0000-0000-000000000002"]],"seq":2,"sessionId":"00000000-0000-0000-0000-000000000001","type":"relay_capacity"}"#,
+                r#"{"relayOverride":1,"retained":[["00000000-0000-0000-0000-000000000001","voice","00000000-0000-0000-0000-000000000002"]],"seq":2,"sessionId":"00000000-0000-0000-0000-000000000001","type":"relay_capacity"}"#,
             ),
             (
                 ControlEvent::VoiceShortcut {

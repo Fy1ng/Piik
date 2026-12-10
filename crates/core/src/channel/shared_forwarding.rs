@@ -1,6 +1,6 @@
 
 use crate::{
-    forwarding::{admit_recipient_slots, file_contribution, manual_screen_copy, media_is_contribution, watch_contribution, ForwardingKind, Slot},
+    forwarding::{admit_recipient_slots, file_contribution, manual_screen_copy, media_is_contribution, watch_contribution, ForwardingKind, SenderSlot, Slot},
     transport::{pair, TransportBook},
     identity::{Identity, LinkedForwardingLimit},
     remote::RemoteRoom,
@@ -23,7 +23,7 @@ struct Admission {
     limit: Option<u32>,
     limit_seq: u64,
     slots: BTreeSet<Slot>,
-    group_admitted: BTreeSet<Slot>,
+    group_admitted: BTreeSet<SenderSlot>,
     group_selected: BTreeSet<Slot>,
     wake: BTreeMap<ForwardingKind, u64>,
     screen: ScreenAdmission,
@@ -70,7 +70,7 @@ impl Groups {
         })).collect();
         let mut screen = BTreeMap::<Uuid, BTreeMap<CopyLease, Proposal>>::new();
         let mut auto_screen_contributes = BTreeMap::<Uuid, BTreeMap<CopyLease, bool>>::new();
-        let mut auto_slots = BTreeMap::<Uuid, BTreeSet<Slot>>::new();
+        let mut auto_slots = BTreeMap::<Uuid, BTreeSet<(Uuid, Slot)>>::new();
         let mut wanted = BTreeSet::new();
         let mut rejected = Vec::new();
         let mut requested = BTreeMap::<Uuid, BTreeSet<Slot>>::new();
@@ -127,7 +127,7 @@ impl Groups {
                             if limit.is_some() {
                                 entries.insert(slot);
                             } else {
-                                auto_slots.entry(owner).or_default().insert(slot);
+                                auto_slots.entry(owner).or_default().insert((endpoint, slot));
                             }
                             if flow.selected {
                                 selected.entry(owner).or_default().insert(slot);
@@ -145,7 +145,7 @@ impl Groups {
                         if limit.is_some() {
                             entries.extend(byte_slots);
                         } else {
-                            auto_slots.entry(owner).or_default().extend(byte_slots);
+                            auto_slots.entry(owner).or_default().extend(byte_slots.map(|slot| (endpoint, slot)));
                         }
                     }
                 }
@@ -175,7 +175,17 @@ impl Groups {
                         .then_some(s)
                 }).collect();
                 group.slots = admit_recipient_slots(Some(limit), previous_slots, actual, &shrink_selected, &owners);
-                group.group_admitted = group.slots.iter().map(|&s| recipient(&owners, s)).collect();
+                let owners_ref = &owners;
+                group.group_admitted = requested
+                    .iter()
+                    .filter(|(endpoint, _)| owners_ref.get(endpoint) == Some(&app))
+                    .flat_map(|(&endpoint, slots)| {
+                        slots.intersection(&group.slots).map(move |&slot| {
+                            let (kind, peer) = recipient(owners_ref, slot);
+                            (endpoint, kind, peer)
+                        })
+                    })
+                    .collect();
                 group.group_selected = selected.get(&app).into_iter().flatten()
                     .filter(|s| group.slots.contains(s))
                     .map(|&s| recipient(&owners, s))
@@ -209,15 +219,22 @@ impl Groups {
                 }
                 rejected.extend(refused);
                 let active_auto = auto_slots.remove(&app).unwrap_or_default();
-                group.group_admitted = active_auto.iter().map(|&s| recipient(&owners, s)).collect();
+                let active_auto_slots: BTreeSet<Slot> = active_auto.iter().map(|&(_, s)| s).collect();
+                group.group_admitted = active_auto
+                    .iter()
+                    .map(|&(endpoint, s)| {
+                        let (kind, peer) = recipient(&owners, s);
+                        (endpoint, kind, peer)
+                    })
+                    .collect();
                 group.group_selected = selected.get(&app).into_iter().flatten()
-                    .filter(|s| active_auto.contains(s))
+                    .filter(|s| active_auto_slots.contains(s))
                     .map(|&s| recipient(&owners, s))
                     .collect();
                 for (lease, is_selected) in auto_screen_contributes.remove(&app).unwrap_or_default() {
                     if group.screen.is_granted(&lease) {
                         let slot = recipient(&owners, (ForwardingKind::Screen, lease.demand.receiver));
-                        group.group_admitted.insert(slot);
+                        group.group_admitted.insert((lease.sender, slot.0, slot.1));
                         if is_selected {
                             group.group_selected.insert(slot);
                         }

@@ -20,6 +20,7 @@ pub enum ForwardingKind {
 }
 
 pub type Slot = (ForwardingKind, Uuid);
+pub type SenderSlot = (Uuid, ForwardingKind, Uuid);
 
 /// Canonical shrink-only forwarding decision owned by the live App session and
 /// broadcast to its reachable approved Browser pages.
@@ -30,16 +31,16 @@ pub struct LocalAppForwarding {
     pub limit: Option<u32>,
     pub seq: u64,
     #[serde(default)]
-    pub retained: Option<BTreeSet<Slot>>,
+    pub retained: Option<BTreeSet<SenderSlot>>,
 }
 
 /// Compute the App's canonical shrink-only retained set for a local limit change.
 /// Never expands past a pending withdrawal or Domain's current group admission.
 pub fn shrink_retained(
     limit: Option<u32>,
-    previous_retained: Option<&BTreeSet<Slot>>,
+    previous_retained: Option<&BTreeSet<SenderSlot>>,
     decision: Option<&crate::wire::LinkedForwarding>,
-) -> Option<BTreeSet<Slot>> {
+) -> Option<BTreeSet<SenderSlot>> {
     let base = match previous_retained {
         Some(previous) => Some(previous.clone()),
         None => decision.map(|d| d.group_admitted.clone()),
@@ -49,9 +50,21 @@ pub fn shrink_retained(
         (Some(n), Some(candidates)) => {
             let empty = BTreeSet::new();
             let selected = decision.map_or(&empty, |d| &d.group_selected);
-            Some(admit_slots(Some(n), &candidates, candidates.clone(), selected))
+            let logical: BTreeSet<Slot> = candidates
+                .iter()
+                .map(|&(_, kind, peer)| (kind, peer))
+                .collect();
+            let allowed = admit_slots(Some(n), &logical, logical.clone(), selected);
+            Some(
+                candidates
+                    .into_iter()
+                    .filter(|&(_, kind, peer)| allowed.contains(&(kind, peer)))
+                    .collect(),
+            )
         }
-        (Some(_), None) => None,
+        // Without an authoritative group projection yet, conservatively withdraw
+        // across all linked endpoints so pages cannot independently exceed `n`.
+        (Some(_), None) => Some(BTreeSet::new()),
         (None, Some(_)) if previous_retained.is_some() => previous_retained.cloned(),
         (None, _) => None,
     }
@@ -297,18 +310,19 @@ impl ForwardingBudget {
         limit: Option<u32>,
         snapshot: &mut Snapshot,
     ) -> Vec<Command> {
-        self.apply_snapshot(limit, None, snapshot, true)
+        self.apply_snapshot(None, limit, None, snapshot, true)
     }
 
     /// Apply all room grants together with an optional local App forwarding
     /// decision, enforcing shrink-only withdrawal until Domain confirms `seq`.
     pub fn apply_linked(
         &mut self,
+        session: Uuid,
         limit: Option<u32>,
         local_app: Option<&LocalAppForwarding>,
         snapshot: &mut Snapshot,
     ) -> Vec<Command> {
-        self.apply_snapshot(limit, local_app, snapshot, true)
+        self.apply_snapshot(Some(session), limit, local_app, snapshot, true)
     }
 
     /// While signaling is recovering, only withdraw from the existing grants.
@@ -317,22 +331,24 @@ impl ForwardingBudget {
         limit: Option<u32>,
         snapshot: &mut Snapshot,
     ) {
-        self.apply_snapshot(limit, None, snapshot, false);
+        self.apply_snapshot(None, limit, None, snapshot, false);
     }
 
     /// Withdraw existing grants under a local App decision while signaling is
     /// unavailable or before Domain confirms the latest setting sequence.
     pub fn apply_linked_retained(
         &mut self,
+        session: Uuid,
         limit: Option<u32>,
         local_app: Option<&LocalAppForwarding>,
         snapshot: &mut Snapshot,
     ) {
-        self.apply_snapshot(limit, local_app, snapshot, false);
+        self.apply_snapshot(Some(session), limit, local_app, snapshot, false);
     }
 
     fn apply_snapshot(
         &mut self,
+        self_session: Option<Uuid>,
         limit: Option<u32>,
         local_app: Option<&LocalAppForwarding>,
         snapshot: &mut Snapshot,
@@ -464,8 +480,18 @@ impl ForwardingBudget {
                     requested.retain(|slot| self.admitted.contains(slot));
                 }
                 if let Some(retained) = &local.retained {
-                    requested.retain(|&(kind, peer)| retained.contains(&(kind, recipient(peer))));
-                } else if !same_app {
+                    if let Some(sender) = self_session {
+                        requested.retain(|&(kind, peer)| {
+                            retained.contains(&(sender, kind, recipient(peer)))
+                        });
+                    } else {
+                        requested.clear();
+                    }
+                } else if same_app {
+                    if local.limit.is_some() {
+                        requested.clear();
+                    }
+                } else {
                     requested = admit_recipient_slots(limit, &self.admitted, requested, &selected, owners);
                 }
             }
@@ -549,16 +575,20 @@ impl ForwardingBudget {
     fn apply_linked_screen(
         &mut self,
         shared: &crate::wire::LinkedScreenAdmission,
-        proposed: &BTreeMap<(Uuid, Uuid), (Uuid, &str, bool, bool)>,
+        proposed: &BTreeMap<(Uuid, Uuid), (Uuid, &str, bool, bool, bool)>,
         current: bool,
-        allow_checks: bool,
+        local_pending: bool,
     ) -> Vec<Command> {
         let allowed = |key: &(Uuid, Uuid)| {
             proposed.get(key).is_some_and(|request| request.2 || shared.granted.contains(&key.1))
         };
         self.screen_copies.retain(allowed);
         if current {
-            self.screen_copies.extend(proposed.keys().filter(|key| allowed(key)).copied());
+            self.screen_copies.extend(proposed.iter().filter_map(|(&key, request)| {
+                let admit = (request.2 || shared.granted.contains(&key.1))
+                    && (!local_pending || !request.4);
+                admit.then_some(key)
+            }));
         }
         if let Some(completed) = self.reported_candidate {
             if self.screen_copies.contains(&(completed.pair_id, completed.flow_id)) {
@@ -574,10 +604,10 @@ impl ForwardingBudget {
             }
         }
         self.previous_standalone_extra = self.previous_standalone_extra.filter(|id| self.screen_copies.iter().any(|(_, flow)| flow == id));
-        let checking = shared.checking.filter(|_| allow_checks);
+        let checking = shared.checking.filter(|_| current && !local_pending);
         self.screen_check = match checking {
             Some(ScreenCopyCheck::Candidate { flow_id: checking_flow, check_id }) => {
-                proposed.iter().find_map(|(&(pair_id, flow_id), &(publication_id, _, manual, paused))| {
+                proposed.iter().find_map(|(&(pair_id, flow_id), &(publication_id, _, manual, paused, _))| {
                     let current = flow_id == checking_flow && !manual && !paused
                         && self.reported_candidate.is_none_or(|done| done.check_id != Some(check_id));
                     current.then(|| {
@@ -614,7 +644,7 @@ impl ForwardingBudget {
                     CandidateResult::Unavailable => ScreenCopyAnswer::Unavailable { pair_id, flow_id },
                 };
                 if !matches!(result, CandidateResult::Measured(true)) {
-                    let (_, room, _, _) = proposed[&(pair_id, flow_id)];
+                    let (_, room, _, _, _) = proposed[&(pair_id, flow_id)];
                     self.limited_rooms.entry((room.to_owned(), ForwardingKind::Screen)).or_default();
                 }
                 (pending.check_id.unwrap(), answer)
@@ -653,13 +683,13 @@ impl ForwardingBudget {
                         else { continue };
                     manual_screen_copy(publication, contributes, personal_limit, room.relay_capacity)
                 };
-                proposed.insert((pair.id, flow.id), (publication.id, publication.room_id.as_str(), manual, publication.paused));
+                proposed.insert((pair.id, flow.id), (publication.id, publication.room_id.as_str(), manual, publication.paused, contributes));
             }
         }
         if let Some(shared) = snapshot.linked_forwarding.as_ref()
             .filter(|_| personal_limit.is_none()).and_then(|group| group.screen.as_ref())
         {
-            let commands = self.apply_linked_screen(shared, &proposed, current, current && !local_pending);
+            let commands = self.apply_linked_screen(shared, &proposed, current, local_pending);
             self.retain_screen_copies(&mut snapshot.pairs, &proposed);
             return commands;
         }
@@ -675,7 +705,9 @@ impl ForwardingBudget {
         self.declined_screen.retain(|key| proposed.contains_key(key) && !paused(key));
         self.previous_standalone_extra = self.previous_standalone_extra.filter(|id| self.screen_copies.iter().any(|(_, flow)| flow == id));
         if current {
-            self.screen_copies.extend(proposed.iter().filter_map(|(&key, (_, _, manual, _))| manual.then_some(key)));
+            self.screen_copies.extend(proposed.iter().filter_map(|(&key, (_, _, manual, _, contributes))| {
+                (*manual && (!local_pending || !*contributes)).then_some(key)
+            }));
         }
         let mut commands = Vec::new();
         if current && !local_pending && self.screen_copies.len() < previously_used {
@@ -701,14 +733,14 @@ impl ForwardingBudget {
                     self.previous_standalone_extra = Some(key.1);
                 } else {
                     self.declined_screen.insert(key);
-                    let (_, room, _, _) = proposed[&key];
+                    let (_, room, _, _, _) = proposed[&key];
                     self.limited_rooms.entry((room.to_owned(), ForwardingKind::Screen)).or_default();
                     commands.push(Command::FlowState { pair_id: key.0, flow_id: key.1, state: FlowState::CapacityUnavailable });
                 }
             }
         }
         if current && !local_pending {
-            for (&key, &(publication_id, _, _, _)) in &proposed {
+            for (&key, &(publication_id, _, _, _, _)) in &proposed {
                 if self.screen_copies.contains(&key) || self.declined_screen.contains(&key) {
                     continue;
                 }
@@ -731,7 +763,7 @@ impl ForwardingBudget {
         commands
     }
 
-    fn retain_screen_copies(&self, pairs: &mut [crate::wire::PairInfo], proposed: &BTreeMap<(Uuid, Uuid), (Uuid, &str, bool, bool)>) {
+    fn retain_screen_copies(&self, pairs: &mut [crate::wire::PairInfo], proposed: &BTreeMap<(Uuid, Uuid), (Uuid, &str, bool, bool, bool)>) {
         for pair in pairs {
             pair.outgoing.retain(|flow| {
                 let key = (pair.id, flow.id);
@@ -752,39 +784,39 @@ mod tests {
         use crate::wire::LinkedScreenAdmission;
         let id = Uuid::from_u128;
         let proposals = [
-            ((id(1), id(2)), (id(3), "room", false, false)),
-            ((id(4), id(5)), (id(3), "room", false, false)),
+            ((id(1), id(2)), (id(3), "room", false, false, true)),
+            ((id(4), id(5)), (id(3), "room", false, false, true)),
         ].into();
         let mut budget = ForwardingBudget::default();
         let first = ScreenCopyCheck::Candidate { check_id: id(6), flow_id: id(2) };
         let mut snapshot = LinkedScreenAdmission { checking: Some(first), ..Default::default() };
-        assert!(budget.apply_linked_screen(&snapshot, &proposals, true, true).is_empty());
+        assert!(budget.apply_linked_screen(&snapshot, &proposals, true, false).is_empty());
         let candidate = budget.pending_screen_copy().unwrap();
         assert!(budget.resolve_screen_copy_without_reference(candidate, Some(50)));
         assert!(!budget.resolve_screen_copy(candidate, true));
-        assert!(matches!(budget.apply_linked_screen(&snapshot, &proposals, true, true).as_slice(), [
+        assert!(matches!(budget.apply_linked_screen(&snapshot, &proposals, true, false).as_slice(), [
             Command::ScreenCopyChecked { answer: ScreenCopyAnswer::NeedsReference { cost_bps: 50, .. }, .. }
         ]));
-        assert!(budget.apply_linked_screen(&snapshot, &proposals, true, true).is_empty());
+        assert!(budget.apply_linked_screen(&snapshot, &proposals, true, false).is_empty());
         assert!(budget.pending_screen_copy().is_none());
 
         snapshot.checking = Some(ScreenCopyCheck::Reference { check_id: id(7), cost_bps: 60 });
-        budget.apply_linked_screen(&snapshot, &proposals, true, true);
+        budget.apply_linked_screen(&snapshot, &proposals, true, false);
         let reference = budget.pending_screen_reference().unwrap();
         assert!(budget.resolve_screen_reference(reference, None));
-        assert!(matches!(budget.apply_linked_screen(&snapshot, &proposals, true, true).as_slice(), [
+        assert!(matches!(budget.apply_linked_screen(&snapshot, &proposals, true, false).as_slice(), [
             Command::ScreenCopyChecked { answer: ScreenCopyAnswer::Reference { fits: None }, .. }
         ]));
-        assert!(budget.apply_linked_screen(&snapshot, &proposals, true, true).is_empty());
+        assert!(budget.apply_linked_screen(&snapshot, &proposals, true, false).is_empty());
         assert!(!budget.resolve_screen_reference(reference, Some(true)));
 
         snapshot.granted.insert(candidate.flow_id);
         snapshot.checking = None;
-        assert!(budget.apply_linked_screen(&snapshot, &proposals, false, false).is_empty());
+        assert!(budget.apply_linked_screen(&snapshot, &proposals, false, true).is_empty());
         assert!(budget.pending_screen_copy().is_none());
         assert!(!budget.screen_copies.contains(&(candidate.pair_id, candidate.flow_id)));
         snapshot.checking = Some(ScreenCopyCheck::Candidate { check_id: id(8), flow_id: id(5) });
-        budget.apply_linked_screen(&snapshot, &proposals, true, true);
+        budget.apply_linked_screen(&snapshot, &proposals, true, false);
         let next = budget.pending_screen_copy().unwrap();
         assert_eq!(next.previous_flow_id, None, "the Domain sequences linked copies");
         assert_eq!(budget.previous_standalone_extra, Some(candidate.flow_id),
@@ -1067,25 +1099,25 @@ mod tests {
         raw.linked_forwarding = Some(LinkedForwarding {
             app_session_id: app, limit_seq: 0, limit: Some(2), screen: None,
             admitted: [peer, page, other].map(|peer| (ForwardingKind::Voice, peer)).into(),
-            group_admitted: [peer, other].map(|peer| (ForwardingKind::Voice, peer)).into(),
+            group_admitted: [peer, other].map(|peer| (app, ForwardingKind::Voice, peer)).into(),
             group_selected: [peer, other].map(|peer| (ForwardingKind::Voice, peer)).into(),
             wake: Default::default(),
         });
         raw.recipient_owners = [(page, peer)].into();
         let mut budget = ForwardingBudget::default();
         let initial = LocalAppForwarding { app_session_id: app, limit: Some(2), seq: 0, retained: None };
-        budget.apply_linked(Some(2), Some(&initial), &mut raw.clone());
+        budget.apply_linked(app, Some(2), Some(&initial), &mut raw.clone());
         let drop_to_one = LocalAppForwarding {
             app_session_id: app, limit: Some(1), seq: 1,
             retained: shrink_retained(Some(1), None, raw.linked_forwarding.as_ref()),
         };
         let mut smaller = raw.clone();
-        budget.apply_linked_retained(Some(1), Some(&drop_to_one), &mut smaller);
+        budget.apply_linked_retained(app, Some(1), Some(&drop_to_one), &mut smaller);
         assert_eq!(smaller.pairs[0].outgoing, [own, relay]);
         assert_eq!(smaller.pairs[1].outgoing, [page_relay]);
         assert!(smaller.pairs[2].outgoing.is_empty());
         let mut replayed = raw.clone();
-        budget.apply_linked(Some(1), Some(&drop_to_one), &mut replayed);
+        budget.apply_linked(app, Some(1), Some(&drop_to_one), &mut replayed);
         assert_eq!(replayed.pairs[0].outgoing, [own, relay]);
         assert_eq!(replayed.pairs[1].outgoing, [page_relay]);
         assert!(replayed.pairs[2].outgoing.is_empty());
@@ -1093,10 +1125,10 @@ mod tests {
         shared.limit = Some(1);
         shared.limit_seq = 1;
         shared.admitted.remove(&(ForwardingKind::Voice, other));
-        shared.group_admitted.remove(&(ForwardingKind::Voice, other));
+        shared.group_admitted.remove(&(app, ForwardingKind::Voice, other));
         shared.group_selected.remove(&(ForwardingKind::Voice, other));
         let mut confirmed = raw.clone();
-        budget.apply_linked(Some(1), Some(&drop_to_one), &mut confirmed);
+        budget.apply_linked(app, Some(1), Some(&drop_to_one), &mut confirmed);
         assert_eq!(confirmed.pairs[0].outgoing, [own, relay]);
         assert_eq!(confirmed.pairs[1].outgoing, [page_relay]);
         let off = LocalAppForwarding {
@@ -1104,10 +1136,10 @@ mod tests {
             retained: shrink_retained(Some(0), None, raw.linked_forwarding.as_ref()),
         };
         let mut withdrawn = raw.clone();
-        budget.apply_linked_retained(Some(0), Some(&off), &mut withdrawn);
+        budget.apply_linked_retained(app, Some(0), Some(&off), &mut withdrawn);
         assert_eq!(withdrawn.pairs[0].outgoing, [own]);
         let mut replayed = raw.clone();
-        budget.apply_linked(Some(0), Some(&off), &mut replayed);
+        budget.apply_linked(app, Some(0), Some(&off), &mut replayed);
         assert_eq!(replayed.pairs[0].outgoing, [own]);
         let shared = raw.linked_forwarding.as_mut().unwrap();
         shared.limit = Some(0);
@@ -1120,14 +1152,14 @@ mod tests {
             retained: shrink_retained(Some(1), None, raw.linked_forwarding.as_ref()),
         };
         let mut raised = raw.clone();
-        assert!(budget.apply_linked(Some(1), Some(&raise), &mut raised).is_empty());
+        assert!(budget.apply_linked(app, Some(1), Some(&raise), &mut raised).is_empty());
         assert_eq!(raised.pairs[0].outgoing, [own]);
         let shared = raw.linked_forwarding.as_mut().unwrap();
         shared.limit = Some(1);
         shared.limit_seq = 3;
         shared.admitted.extend([peer, page].map(|peer| (ForwardingKind::Voice, peer)));
-        shared.group_admitted.insert((ForwardingKind::Voice, peer));
-        let wake = budget.apply_linked(Some(1), Some(&raise), &mut raw);
+        shared.group_admitted.insert((app, ForwardingKind::Voice, peer));
+        let wake = budget.apply_linked(app, Some(1), Some(&raise), &mut raw);
         assert!(matches!(wake.as_slice(), [Command::ForwardingAvailable { room_id, kind: None }] if room_id == "r"));
         assert_eq!(raw.pairs[0].outgoing, [own, relay]);
         assert_eq!(raw.pairs[1].outgoing, [page_relay]);
@@ -1159,19 +1191,19 @@ mod tests {
         raw.linked_forwarding = Some(LinkedForwarding {
             app_session_id: app, limit_seq: 0, limit: Some(2), screen: None,
             admitted: [(ForwardingKind::Voice, p1), (ForwardingKind::Voice, p2)].into(),
-            group_admitted: [(ForwardingKind::Voice, p1), (ForwardingKind::Voice, p2)].into(),
+            group_admitted: [(app, ForwardingKind::Voice, p1), (app, ForwardingKind::Voice, p2)].into(),
             group_selected: [(ForwardingKind::Voice, p1)].into(),
             wake: Default::default(),
         });
 
         for target in [Some(1), Some(2), None] {
             let mut budget = ForwardingBudget::default();
-            assert!(budget.apply_linked(Some(2), None, &mut raw.clone()).is_empty());
+            assert!(budget.apply_linked(app, Some(2), None, &mut raw.clone()).is_empty());
             // Save Off (seq 1) while raw Domain snapshot still says limit 2 (seq 0).
             let off_retained = shrink_retained(Some(0), None, raw.linked_forwarding.as_ref());
             let off = LocalAppForwarding { app_session_id: app, limit: Some(0), seq: 1, retained: off_retained.clone() };
             let mut at_off = raw.clone();
-            let refused = budget.apply_linked(Some(0), Some(&off), &mut at_off);
+            let refused = budget.apply_linked(app, Some(0), Some(&off), &mut at_off);
             assert_eq!(at_off.pairs[0].outgoing, [own]);
             assert!(at_off.pairs[1].outgoing.is_empty());
             assert_eq!(refused.iter().filter(|c| matches!(c, Command::FlowState { state: FlowState::Failed, .. })).count(), 2);
@@ -1183,7 +1215,7 @@ mod tests {
             assert_eq!(raised_retained, Some(BTreeSet::new()));
             let raised = LocalAppForwarding { app_session_id: app, limit: target, seq: 2, retained: raised_retained };
             let mut stale = raw.clone();
-            let stale_cmds = budget.apply_linked(target, Some(&raised), &mut stale);
+            let stale_cmds = budget.apply_linked(app, target, Some(&raised), &mut stale);
             assert_eq!(stale.pairs[0].outgoing, [own], "stale snapshot revived flow for target {target:?}");
             assert!(stale.pairs[1].outgoing.is_empty(), "stale snapshot revived peer 2 for target {target:?}");
             assert!(!stale_cmds.iter().any(|c| matches!(c, Command::ForwardingAvailable { .. })),
@@ -1196,18 +1228,18 @@ mod tests {
             lf.limit_seq = 1;
             lf.admitted.clear();
             lf.wake.insert(ForwardingKind::Voice, 1);
-            let mid_cmds = budget.apply_linked(target, Some(&raised), &mut intermediate);
+            let mid_cmds = budget.apply_linked(app, target, Some(&raised), &mut intermediate);
             assert!(!mid_cmds.iter().any(|c| matches!(c, Command::ForwardingAvailable { .. })),
                 "intermediate Off ack prematurely woke rooms for target {target:?}");
 
-            // Lagged sibling that only sees App-confirmed raised state (retained = None on Auto or Some({p1}))
-            // against its old site snapshot (limit_seq 0) STILL cannot reopen stale flows!
+            // Lagged sibling that only sees App-confirmed raised state against its old site
+            // snapshot (limit_seq 0) STILL cannot reopen stale flows!
             let confirmed_app_view = LocalAppForwarding {
                 app_session_id: app, limit: target, seq: 2,
-                retained: target.map(|_| [(ForwardingKind::Voice, p1)].into()),
+                retained: Some([(app, ForwardingKind::Voice, p1)].into()),
             };
             let mut lagged_sibling = raw.clone();
-            let lag_cmds = budget.apply_linked(target, Some(&confirmed_app_view), &mut lagged_sibling);
+            let lag_cmds = budget.apply_linked(app, target, Some(&confirmed_app_view), &mut lagged_sibling);
             assert_eq!(lagged_sibling.pairs[0].outgoing, [own], "App-side ack alone reopened stale flow on lagged sibling");
             assert!(lagged_sibling.pairs[1].outgoing.is_empty());
             assert!(!lag_cmds.iter().any(|c| matches!(c, Command::ForwardingAvailable { .. })));
@@ -1220,12 +1252,119 @@ mod tests {
             if target == Some(1) {
                 lf.admitted.remove(&(ForwardingKind::Voice, p2));
             }
-            let wake = budget.apply_linked(target, Some(&confirmed_app_view), &mut confirmed);
+            let wake = budget.apply_linked(app, target, Some(&confirmed_app_view), &mut confirmed);
             assert!(wake.iter().any(|c| matches!(c, Command::ForwardingAvailable { room_id, .. } if room_id == "r")),
                 "confirmed seq 2 must wake refused room for target {target:?}");
             assert_eq!(confirmed.pairs[0].outgoing, [own, r1]);
             assert_eq!(confirmed.pairs[1].outgoing.len(), usize::from(target != Some(1)));
         }
+    }
+
+    #[test]
+    fn coalesced_watch_missing_off_does_not_transfer_sender_authority() {
+        use crate::wire::{FlowBinding, LinkedForwarding, PairInfo, PublicationInfo};
+        let id = Uuid::from_u128;
+        let (app, page, user, p1, p2) = (id(1), id(2), id(3), id(4), id(5));
+        let mut page_raw = crate::channel::Channel::new("owner".into(), vec![]).snapshot(page);
+        page_raw.publications = vec![
+            PublicationInfo {
+                id: id(10), session_id: page, user_id: user, room_id: "r".into(), kind: Kind::Voice,
+                screen: None, paused: false, audience: vec![], video_settings: None,
+            },
+            PublicationInfo {
+                id: id(11), session_id: p1, user_id: p1, room_id: "r".into(), kind: Kind::Voice,
+                screen: None, paused: false, audience: vec![], video_settings: None,
+            },
+        ];
+        let own = FlowBinding { id: id(20), publication_id: id(10), input_flow_id: None, presentation: false, selected: true };
+        let r1 = FlowBinding { id: id(21), publication_id: id(11), input_flow_id: Some(id(30)), presentation: false, selected: true };
+        let r2 = FlowBinding { id: id(22), ..r1 };
+        page_raw.pairs = vec![
+            PairInfo { id: id(40), peer_id: p1, outgoing: vec![own, r1], incoming: vec![], rooms: vec!["r".into()], udp_preparation: None, can_receive_video_layers: false },
+            PairInfo { id: id(41), peer_id: p2, outgoing: vec![r2], incoming: vec![], rooms: vec!["r".into()], udp_preparation: None, can_receive_video_layers: false },
+        ];
+        page_raw.linked_forwarding = Some(LinkedForwarding {
+            app_session_id: app, limit_seq: 0, limit: Some(2), screen: None,
+            admitted: [(ForwardingKind::Voice, p1), (ForwardingKind::Voice, p2)].into(),
+            group_admitted: BTreeSet::new(),
+            group_selected: BTreeSet::new(),
+            wake: Default::default(),
+        });
+
+        // Slow page P starts at seq 0 authorizing P -> {p1, p2}, never sees seq 1 (Off),
+        // then sees coalesced seq 2 (both finite 2 and Auto) where Domain handed {p1, p2} to App.
+        for target in [Some(2), None] {
+            let mut slow_page = ForwardingBudget::default();
+            assert!(slow_page.apply_linked(page, None, None, &mut page_raw.clone()).is_empty());
+            let app_handoff = LocalAppForwarding {
+                app_session_id: app,
+                limit: target,
+                seq: 2,
+                retained: Some([(app, ForwardingKind::Voice, p1), (app, ForwardingKind::Voice, p2)].into()),
+            };
+            let mut stale = page_raw.clone();
+            slow_page.apply_linked_retained(page, None, Some(&app_handoff), &mut stale);
+            assert_eq!(stale.pairs[0].outgoing, [own], "slow page P kept withdrawn send after handoff to App for {target:?}");
+            assert!(stale.pairs[1].outgoing.is_empty(), "slow page P kept withdrawn send to p2 after handoff to App for {target:?}");
+        }
+
+        // Control: when seq 2 restores those exact sends to P itself, P retains them.
+        let mut restored_page = ForwardingBudget::default();
+        assert!(restored_page.apply_linked(page, None, None, &mut page_raw.clone()).is_empty());
+        let restored_to_p = LocalAppForwarding {
+            app_session_id: app,
+            limit: Some(2),
+            seq: 2,
+            retained: Some([(page, ForwardingKind::Voice, p1), (page, ForwardingKind::Voice, p2)].into()),
+        };
+        let mut kept = page_raw.clone();
+        restored_page.apply_linked_retained(page, None, Some(&restored_to_p), &mut kept);
+        assert_eq!(kept.pairs[0].outgoing, [own, r1]);
+        assert_eq!(kept.pairs[1].outgoing, [r2]);
+    }
+
+    #[test]
+    fn initial_app_projection_lag_conservatively_bounds_linked_pages() {
+        use crate::wire::{FlowBinding, LinkedForwarding, PairInfo, PublicationInfo};
+        let id = Uuid::from_u128;
+        let (app, page, user, p1, p2) = (id(1), id(2), id(3), id(4), id(5));
+        let mut page_raw = crate::channel::Channel::new("owner".into(), vec![]).snapshot(page);
+        page_raw.publications = vec![
+            PublicationInfo {
+                id: id(10), session_id: page, user_id: user, room_id: "r".into(), kind: Kind::Voice,
+                screen: None, paused: false, audience: vec![], video_settings: None,
+            },
+            PublicationInfo {
+                id: id(11), session_id: p1, user_id: p1, room_id: "r".into(), kind: Kind::Voice,
+                screen: None, paused: false, audience: vec![], video_settings: None,
+            },
+        ];
+        let own = FlowBinding { id: id(20), publication_id: id(10), input_flow_id: None, presentation: false, selected: true };
+        let r1 = FlowBinding { id: id(21), publication_id: id(11), input_flow_id: Some(id(30)), presentation: false, selected: true };
+        let r2 = FlowBinding { id: id(22), ..r1 };
+        page_raw.pairs = vec![
+            PairInfo { id: id(40), peer_id: p1, outgoing: vec![own, r1], incoming: vec![], rooms: vec!["r".into()], udp_preparation: None, can_receive_video_layers: false },
+            PairInfo { id: id(41), peer_id: p2, outgoing: vec![r2], incoming: vec![], rooms: vec!["r".into()], udp_preparation: None, can_receive_video_layers: false },
+        ];
+        page_raw.linked_forwarding = Some(LinkedForwarding {
+            app_session_id: app, limit_seq: 0, limit: Some(2), screen: None,
+            admitted: [(ForwardingKind::Voice, p1), (ForwardingKind::Voice, p2)].into(),
+            group_admitted: BTreeSet::new(),
+            group_selected: BTreeSet::new(),
+            wake: Default::default(),
+        });
+
+        let mut page_budget = ForwardingBudget::default();
+        assert!(page_budget.apply_linked(page, None, None, &mut page_raw.clone()).is_empty());
+
+        // App has no matching LinkedForwarding yet when saving limit 1.
+        let retained = shrink_retained(Some(1), None, None);
+        assert_eq!(retained, Some(BTreeSet::new()));
+        let local = LocalAppForwarding { app_session_id: app, limit: Some(1), seq: 1, retained };
+        let mut bounded = page_raw.clone();
+        page_budget.apply_linked(page, None, Some(&local), &mut bounded);
+        assert_eq!(bounded.pairs[0].outgoing, [own], "page must not keep both third-party flows when App lacks group inventory");
+        assert!(bounded.pairs[1].outgoing.is_empty());
     }
 
     #[test]
@@ -1269,14 +1408,14 @@ mod tests {
                 checking: Some(ScreenCopyCheck::Candidate { flow_id: ungranted_r1.id, check_id: id(99) }),
             }),
             admitted: BTreeSet::new(),
-            group_admitted: [(ForwardingKind::Screen, r1), (ForwardingKind::Screen, r2)].into(),
+            group_admitted: [(app, ForwardingKind::Screen, r1), (app, ForwardingKind::Screen, r2)].into(),
             group_selected: [(ForwardingKind::Screen, r1)].into(),
             wake: Default::default(),
         });
 
         let mut budget = ForwardingBudget::default();
         let mut auto_state = raw.clone();
-        assert!(budget.apply_linked(None, None, &mut auto_state).is_empty());
+        assert!(budget.apply_linked(app, None, None, &mut auto_state).is_empty());
         assert_eq!(auto_state.pairs[0].outgoing, [own_flow, internal_flow, granted_r1]);
         assert_eq!(auto_state.pairs[1].outgoing, [granted_r2]);
         assert_eq!(budget.pending_screen_copy().map(|p| p.flow_id), Some(ungranted_r1.id));
@@ -1290,12 +1429,24 @@ mod tests {
             app_session_id: app, limit: Some(1), seq: 1,
             retained: shrink_retained(Some(1), None, raw.linked_forwarding.as_ref()),
         };
-        assert_eq!(to_one.retained, Some([(ForwardingKind::Screen, r1)].into()));
+        assert_eq!(to_one.retained, Some([(app, ForwardingKind::Screen, r1)].into()));
         let mut finite_pending = raw.clone();
-        budget.apply_linked(Some(1), Some(&to_one), &mut finite_pending);
+        budget.apply_linked(app, Some(1), Some(&to_one), &mut finite_pending);
         assert_eq!(finite_pending.pairs[0].outgoing, [own_flow, internal_flow, granted_r1]);
         assert!(finite_pending.pairs[1].outgoing.is_empty());
         assert!(budget.pending_screen_copy().is_none());
+
+        // Delayed old-setting Auto snapshot (limit_seq 0) promoting ungranted_r1 to granted
+        // MUST NOT admit that second physical screen copy while Auto -> 1 is still pending,
+        // while existing granted_r1, own_flow, and internal_flow stay intact.
+        let mut delayed_grant = raw.clone();
+        let screen = delayed_grant.linked_forwarding.as_mut().unwrap().screen.as_mut().unwrap();
+        screen.granted.insert(ungranted_r1.id);
+        screen.checking = None;
+        budget.apply_linked(app, Some(1), Some(&to_one), &mut delayed_grant);
+        assert_eq!(delayed_grant.pairs[0].outgoing, [own_flow, internal_flow, granted_r1],
+            "delayed old-setting Auto grant must not admit a second physical screen copy during pending Auto -> 1");
+        assert!(delayed_grant.pairs[1].outgoing.is_empty());
 
         // Lower further to Off (0): own_flow & internal_flow still survive, contributing copies stop.
         let to_off = LocalAppForwarding {
@@ -1303,7 +1454,7 @@ mod tests {
             retained: shrink_retained(Some(0), to_one.retained.as_ref(), raw.linked_forwarding.as_ref()),
         };
         let mut off_pending = raw.clone();
-        budget.apply_linked_retained(Some(0), Some(&to_off), &mut off_pending);
+        budget.apply_linked_retained(app, Some(0), Some(&to_off), &mut off_pending);
         assert_eq!(off_pending.pairs[0].outgoing, [own_flow, internal_flow]);
         assert!(off_pending.pairs[1].outgoing.is_empty());
     }

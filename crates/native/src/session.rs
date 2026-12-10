@@ -330,8 +330,8 @@ struct Live {
     screen_copy: Option<ScreenCopyReply>,
     room_open_failures: BTreeMap<String, NativeRoomOpenReason>,
     forwarding_budget: piik_core::forwarding::ForwardingBudget,
-    local_retained: Option<BTreeSet<piik_core::forwarding::Slot>>,
-    confirmed_retained: Option<BTreeSet<piik_core::forwarding::Slot>>,
+    local_retained: Option<BTreeSet<piik_core::forwarding::SenderSlot>>,
+    confirmed_retained: Option<BTreeSet<piik_core::forwarding::SenderSlot>>,
     session: Uuid,
     room: RoomTurns,
     peers: NativePeers,
@@ -733,7 +733,7 @@ pub struct RelayCapacityState {
     pub session_id: Uuid,
     pub relay_override: Option<u32>,
     pub seq: u64,
-    pub retained: Option<BTreeSet<piik_core::forwarding::Slot>>,
+    pub retained: Option<BTreeSet<piik_core::forwarding::SenderSlot>>,
 }
 
 impl RelayCapacityState {
@@ -3610,7 +3610,8 @@ impl Session {
         limit: Option<u32>,
         socket: Option<&mut Writer<'_>>,
     ) -> Result<()> {
-        if self.forwarding_limit != limit {
+        let changed = self.forwarding_limit != limit;
+        if changed {
             self.forwarding_limit = limit;
             self.forwarding_seq = self.forwarding_seq.saturating_add(1);
         }
@@ -3621,11 +3622,13 @@ impl Session {
                 .as_deref()
                 .and_then(|s| s.linked_forwarding.as_ref())
                 .filter(|d| d.app_session_id == live.session);
-            live.local_retained = piik_core::forwarding::shrink_retained(
-                limit,
-                live.local_retained.as_ref(),
-                decision,
-            );
+            if changed || decision.is_none_or(|d| d.limit_seq < self.forwarding_seq) {
+                live.local_retained = piik_core::forwarding::shrink_retained(
+                    limit,
+                    live.local_retained.as_ref(),
+                    decision,
+                );
+            }
             let local = RelayCapacityState {
                 session_id: live.session,
                 relay_override: self.forwarding_limit,
@@ -3649,7 +3652,7 @@ impl Session {
             if let Some(state) = state {
                 anyhow::ensure!(state.sessions.iter().any(|session| session.id == live.session), "session_expired");
                 let local_app = local.local_forwarding();
-                live.forwarding_budget.apply_linked_retained(limit, Some(&local_app), state);
+                live.forwarding_budget.apply_linked_retained(live.session, limit, Some(&local_app), state);
                 let (pairs, files, watches) = (state.pairs.clone(), state.files.clone(), state.watch_bytes.clone());
                 // Local withdrawal must not wait for a writable site connection.
                 live.drive_peer(&self.pending_captures, None, |peers| peers.withdraw_forwarding(pairs, files, watches)).await?;
@@ -3729,7 +3732,7 @@ impl Session {
             {
                 if decision.limit_seq >= self.forwarding_seq {
                     live.local_retained = None;
-                    live.confirmed_retained = decision.limit.map(|_| decision.group_admitted.clone());
+                    live.confirmed_retained = Some(decision.group_admitted.clone());
                 } else if live.local_retained.is_none() {
                     live.local_retained = piik_core::forwarding::shrink_retained(
                         self.forwarding_limit,
@@ -4096,7 +4099,7 @@ impl Live {
     ) -> Result<()> {
         anyhow::ensure!(state.sessions.iter().any(|session| session.id == self.session), "session_expired");
         let updates = self.forwarding_budget.capacity_updates(self.session, limit, &state);
-        let commands = self.forwarding_budget.apply_linked(limit, local_app, &mut state);
+        let commands = self.forwarding_budget.apply_linked(self.session, limit, local_app, &mut state);
         let wanted = self.forwarding_budget.pending_screen_copy().map(ScreenCheck::Candidate)
             .or_else(|| self.forwarding_budget.pending_screen_reference().map(ScreenCheck::Reference));
         let replace_check = self.screen_copy.as_ref().map(|(pending, _)| *pending) != wanted;

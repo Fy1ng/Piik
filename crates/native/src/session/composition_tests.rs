@@ -222,14 +222,17 @@ async fn changing_native_limit_rechecks_a_file_relay_and_reports_one_refusal() -
         .contains("byte_branch_refused")));
     let directory = tempfile::tempdir()?;
     let mut raw = native.live.as_ref().unwrap().room.snapshot.borrow().clone().unwrap();
+    let (relay_tx, relay_rx) = watch::channel(None);
     native.hosting = Some(Hosting {
-        preparation: None, directory: directory.path().into(), identity: (raw.channel.id, core.user),
+        preparation: None, relay_capacity: Some(relay_tx), directory: directory.path().into(), identity: (raw.channel.id, core.user),
         commands: mpsc::channel(1).1, ready: watch::channel(None).0, desktop: None,
     });
     raw.linked_forwarding = Some(piik_core::wire::LinkedForwarding {
         screen: None,
-        app_session_id: core.session, limit: Some(1),
+        app_session_id: core.session, limit_seq: 0, limit: Some(1),
         admitted: [(piik_core::forwarding::ForwardingKind::File, plan.downstream[0])].into(),
+        group_admitted: [(piik_core::forwarding::ForwardingKind::File, plan.downstream[0])].into(),
+        group_selected: Default::default(),
         wake: Default::default(),
     });
     native.forwarding_limit = Some(1);
@@ -250,27 +253,37 @@ async fn changing_native_limit_rechecks_a_file_relay_and_reports_one_refusal() -
         // Cancel the blocked write after its local setting was persisted.
     }
     ensure!(Hosting::forwarding_limit(directory.path())? == Some(0));
+    let published = relay_rx.borrow().clone().context("missing watch relay_capacity before blocked site write")?;
+    ensure!(published.session_id == core.session && published.relay_override == Some(0)
+        && published.seq == 1 && published.retained == Some(BTreeSet::new()));
     let mut retained = raw.clone();
-    native.live.as_mut().unwrap().forwarding_budget.apply_retained(Some(0), &mut retained);
+    native.live.as_mut().unwrap().forwarding_budget.apply_linked_retained(Some(0), Some(&published.local_forwarding()), &mut retained);
     ensure!(retained.files[0].downstream.is_empty() && retained.files[1].downstream == plan.downstream,
         "local forwarding did not stop before the site writer blocked");
     // A still-current but older shared grant must not reopen the withdrawn send.
     native.state(raw.clone(), &mut writer, BTreeSet::new()).await?;
     let mut replayed = raw.clone();
-    native.live.as_mut().unwrap().forwarding_budget.apply_retained(Some(0), &mut replayed);
+    native.live.as_mut().unwrap().forwarding_budget.apply_linked_retained(Some(0), Some(&published.local_forwarding()), &mut replayed);
     ensure!(replayed.files[0].downstream.is_empty() && replayed.files[1].downstream == plan.downstream);
     native.live.as_mut().unwrap().room.disconnected();
     for capacity in [0, 2] {
         let (result, response) = oneshot::channel();
         HostCommand::RelayCapacity { request: RelayCapacityRequest::Set { session_id: core.session, capacity: Some(capacity) }, result }
             .unavailable(&mut native).await?;
-        ensure!(response.await?.map_err(anyhow::Error::msg)?.relay_override == Some(capacity));
+        let state = response.await?.map_err(anyhow::Error::msg)?;
+        ensure!(state.relay_override == Some(capacity) && state.retained == Some(BTreeSet::new()));
         let room = &native.live.as_ref().unwrap().room;
         ensure!(room.snapshot.borrow().is_none());
         let files = &room.retained_forwarding.as_ref().unwrap().files;
         ensure!(files[0].downstream.is_empty() && files[1].downstream == plan.downstream);
     }
-    native.state(raw, &mut writer, BTreeSet::new()).await?;
+    let raised = relay_rx.borrow().clone().unwrap();
+    ensure!(raised.relay_override == Some(2) && raised.seq == 2 && raised.retained == Some(BTreeSet::new()));
+    // Replaying raw (limit_seq 0) after 1 -> 0 -> 2 MUST NOT revive the withdrawn file relay!
+    native.state(raw.clone(), &mut writer, BTreeSet::new()).await?;
+    let mut after_stale = raw.clone();
+    native.live.as_mut().unwrap().forwarding_budget.apply_linked_retained(Some(2), Some(&raised.local_forwarding()), &mut after_stale);
+    ensure!(after_stale.files[0].downstream.is_empty() && after_stale.files[1].downstream == plan.downstream);
     ensure!(native.live.as_ref().unwrap().room.snapshot.borrow().as_ref().unwrap().files[0].downstream == plan.downstream);
     native.release().await?;
     Ok(())
@@ -384,6 +397,7 @@ fn session(core: &mut CoreBurst, state: Snapshot) -> Session {
         turn: None,
         local_slots: None,
         forwarding_limit: None,
+        forwarding_seq: 0,
         service_admission: None,
         config: Config {
             url: "ws://owned.invalid".into(),
@@ -398,6 +412,8 @@ fn session(core: &mut CoreBurst, state: Snapshot) -> Session {
             screen_copy: None,
             room_open_failures: Default::default(),
             forwarding_budget: Default::default(),
+            local_retained: None,
+            confirmed_retained: None,
             session: core.session,
             room: RoomTurns {
                 retained_forwarding: None,
@@ -589,6 +605,7 @@ async fn stored_room_commit_precedes_reply_and_stop_discards_queued_work() -> Re
     });
     let join = Command::Join {
         app_forwarding_limit: None,
+        app_forwarding_seq: 0,
         snapshot_form: Default::default(),
         version: piik_core::PRODUCT_VERSION,
         name: "Owned".into(),
@@ -744,6 +761,7 @@ fn room_review_session() -> Result<(
     let (_sender, commands) = mpsc::channel(4);
     native.hosting = Some(Hosting {
         preparation: None,
+        relay_capacity: None,
         directory: dir.path().into(),
         identity,
         ready,

@@ -242,6 +242,7 @@ export class ChannelSession {
   private readonly readMarkers = new RoomReadMarkers();
   private socket: WebSocket | null = null;
   private forwardingBudget: ReturnType<ChannelConversation["forwardingBudget"]>;
+  private appForwarding?: NativeRelayCapacity;
   private limitedCopies: ReturnType<ChannelConversation["limitedCopies"]>;
   private limitedWatch?: { timer?: ReturnType<typeof setTimeout> };
   private screenCopyRead?: { pending: PendingScreenCopy | PendingScreenReference; controller: AbortController };
@@ -1015,12 +1016,40 @@ export class ChannelSession {
     }
   }
 
+  private rememberAppForwarding(next: NativeRelayCapacity): void {
+    const current = this.appForwarding;
+    if (current && current.sessionId === next.sessionId && next.seq < current.seq) return;
+    if (current && current.sessionId === next.sessionId && current.seq === next.seq
+      && current.relayOverride === next.relayOverride
+      && JSON.stringify(current.retained) === JSON.stringify(next.retained)) return;
+    this.appForwarding = next;
+    const { sessionId, self } = this.view, state = this.roomSnapshot;
+    if (sessionId && self && state && state.linkedForwarding?.appSessionId === next.sessionId) {
+      this.applyForwarding(sessionId, state, self.id);
+    }
+  }
+
   private applyForwarding(sessionId: string, state: ChannelSnapshot, userId: string | undefined): void {
+    const connected = this.view.connection === "connected";
+    if (connected && this.appForwarding) {
+      const linked = state.linkedForwarding?.appSessionId;
+      if (linked && linked !== this.appForwarding.sessionId
+        || !linked && this.app?.admittedEndpoint !== this.appForwarding.sessionId) {
+        this.appForwarding = undefined;
+      }
+    }
+    const localApp = this.appForwarding && state.linkedForwarding?.appSessionId === this.appForwarding.sessionId
+      ? JSON.stringify({
+        appSessionId: this.appForwarding.sessionId,
+        limit: this.appForwarding.relayOverride,
+        seq: this.appForwarding.seq,
+        retained: this.appForwarding.retained,
+      }) : undefined;
     const limit = this.view.forwardingLimit;
     const budget = this.forwardingBudget;
     const result = userId && budget
       ? JSON.parse(budget.apply(limit < 0 ? undefined : limit, sessionId, JSON.stringify(state),
-        this.view.connection === "connected")) as {
+        connected, localApp)) as {
         snapshot: Pick<ChannelSnapshot, "watchBytes" | "pairs" | "files">;
         commands: ChannelCommand[];
         capacity: (ChannelCommand & { requestId: string })[];
@@ -1510,6 +1539,9 @@ export class ChannelSession {
           canReceiveVoiceShortcut: () => this.app === app && this.view.connection === "connected" && this.voice.joined(),
           onPreparationChanged: () => {
             if (this.app === app) this.publishNativePreparation();
+          },
+          onRelayCapacity: capacity => {
+            if (this.app === app) this.rememberAppForwarding(capacity);
           },
         });
         this.app = app;
@@ -2626,6 +2658,7 @@ export class ChannelSession {
     if (this.app !== app || !app.connected) throw new Error("app_disconnected");
     if (this.roomSnapshot?.linkedForwarding?.appSessionId !== owner
         || owner !== undefined && result.sessionId !== owner) throw new Error("app_context_changed");
+    this.rememberAppForwarding(result);
     return result;
   };
   setAppRelayOverride = (previous: NativeRelayCapacity, capacity: number | null): Promise<NativeRelayCapacity> =>
@@ -2637,6 +2670,7 @@ export class ChannelSession {
       const result = await app.setRelayCapacity(previous, capacity);
       if (this.app !== app || !app.connected || result.sessionId !== previous.sessionId) throw new Error("app_disconnected");
       if (this.roomSnapshot?.linkedForwarding?.appSessionId !== owner) throw new Error("app_context_changed");
+      this.rememberAppForwarding(result);
       return result;
     }, false);
   deleteRoom = (roomId: string, deleteData: boolean, localResult?: AbortSignal): Promise<{ dataRemoved: boolean }> => this.action(`delete:${roomId}`, async () => {
@@ -4370,6 +4404,7 @@ export class ChannelSession {
     this.offlineCandidates = [];
     this.forwardingBudget?.free();
     this.forwardingBudget = undefined;
+    if (!readmit) this.appForwarding = undefined;
     clearTimeout(this.limitedWatch?.timer);
     this.limitedWatch = undefined;
     this.limitedCopies?.free();

@@ -13191,7 +13191,7 @@ test("App forwarding settings target the connected endpoint independently of roo
     await app.onopen?.();
     app.receive({ id: app.sent.at(-1)!.id, result: null });
     await vi.waitFor(() => expect(session.getSnapshot().appConnected).toBe(true));
-    const setting = { sessionId: crypto.randomUUID(), relayOverride: 256 };
+    const setting = { sessionId: crypto.randomUUID(), relayOverride: 256, seq: 0, retained: null };
     const read = session.appRelayCapacity();
     expect(app.sent.at(-1)).toMatchObject({ type: "relay_capacity", action: "read" });
     expect(app.sent.at(-1)).not.toHaveProperty("roomId");
@@ -13201,8 +13201,8 @@ test("App forwarding settings target the connected endpoint independently of roo
     const write = session.setAppRelayOverride(setting, 3);
     expect(app.sent.at(-1)).toMatchObject({ type: "relay_capacity", action: "set", sessionId: setting.sessionId, capacity: 3 });
     session.browse("second");
-    app.receive({ id: app.sent.at(-1)!.id, result: { ...setting, relayOverride: 3 } });
-    expect(await write).toEqual({ ...setting, relayOverride: 3 });
+    app.receive({ id: app.sent.at(-1)!.id, result: { ...setting, relayOverride: 3, seq: 1 } });
+    expect(await write).toEqual({ ...setting, relayOverride: 3, seq: 1 });
     expect(session.getSnapshot().forwardingLimit).toBe(4);
     expect(socket.sent.some(command => command.type === "relay_capacity")).toBe(false);
     socket.close();
@@ -13212,12 +13212,115 @@ test("App forwarding settings target the connected endpoint independently of roo
     expect(await retained).toEqual(setting);
     const off = session.setAppRelayOverride(setting, 0);
     expect(app.sent.at(-1)).toMatchObject({ type: "relay_capacity", action: "set", sessionId: setting.sessionId, capacity: 0 });
-    app.receive({ id: app.sent.at(-1)!.id, result: { ...setting, relayOverride: 0 } });
+    app.receive({ id: app.sent.at(-1)!.id, result: { ...setting, relayOverride: 0, seq: 2, retained: [] } });
     expect((await off).relayOverride).toBe(0);
     const wrongEndpoint = session.setAppRelayOverride(setting, 2);
     const rejectedEndpoint = expect(wrongEndpoint).rejects.toThrow("app_disconnected");
-    app.receive({ id: app.sent.at(-1)!.id, result: { ...setting, sessionId: crypto.randomUUID(), relayOverride: 2 } });
+    app.receive({ id: app.sent.at(-1)!.id, result: { ...setting, sessionId: crypto.randomUUID(), relayOverride: 2, seq: 3 } });
     await rejectedEndpoint;
+  } finally { session.close(); }
+});
+
+test("Linked App Off, split decrease, stale revival, bridge reconnect, and Auto screen copies enforce canonical withdrawal on Browser", async () => {
+  vi.spyOn(appLink, "discoverChannelAppHealth").mockResolvedValue({ service: "piik-channel-app", ...PRODUCT_VERSION, port: 8793, token: "approved" });
+  vi.stubGlobal("RTCPeerConnection", RoomPeerConnection);
+  const { session, socket } = await setup(1000, false, "", true, ["first"]);
+  const core = await import("../crates/browser/pkg/piik_browser.js");
+  vi.spyOn(ChannelConversation.prototype, "forwardingBudget").mockImplementation(() => new core.ForwardingBudget());
+  const media = vi.spyOn(ChannelMedia.prototype, "update");
+  const files = vi.spyOn(session.attachments, "update");
+  const bytes = vi.spyOn(ByteDelivery.prototype, "update");
+  try {
+    const [userId, sessionId, helper, source, one, two] = Array.from({ length: 6 }, () => crypto.randomUUID());
+    const state = structuredClone(session.getSnapshot().state!);
+    state.channel.id = crypto.randomUUID();
+    state.channel.ownerId = state.users[0].id = userId;
+    state.sessions = [sessionId, helper, source, one, two].map(id => ({
+      ...PRODUCT_VERSION, id, online: true, userId: id === sessionId || id === helper ? userId : crypto.randomUUID(),
+      ...(id === sessionId ? { helperSessionId: helper } : {}),
+    }));
+    const room = state.channel.rooms[0];
+    room.creatorId = userId;
+    room.participantSessionIds = state.sessions.map(({ id }) => id);
+    room.relayCapacity = 4;
+    room.delivery = { hostSessionId: source, bindingId: crypto.randomUUID() };
+    const voice = { id: crypto.randomUUID(), sessionId: source, userId: state.sessions[2].userId,
+      roomId: room.id, paused: false, audience: [], kind: "voice" as const };
+    const own = { ...voice, id: crypto.randomUUID(), sessionId, userId };
+    state.publications = [voice, own];
+    const input = { id: crypto.randomUUID(), publicationId: voice.id, selected: true, inputFlowId: null };
+    const relays = [one, two].map(() => ({ ...input, id: crypto.randomUUID(), inputFlowId: input.id }));
+    const microphone = { ...input, id: crypto.randomUUID(), publicationId: own.id };
+    const pair = (peerId: string, incoming: typeof state.pairs[number]["incoming"], outgoing: typeof state.pairs[number]["outgoing"]) => ({
+      id: crypto.randomUUID(), peerId, rooms: [room.id], incoming, outgoing, canReceiveVideoLayers: false,
+    });
+    state.pairs = [pair(source, [input], []), pair(one, [], [relays[0], microphone]), pair(two, [], [relays[1]])];
+    const attachment = { id: crypto.randomUUID(), name: "generated.bin", size: 3,
+      mediaType: "application/octet-stream", sha256: "a".repeat(64) };
+    state.files = [{ roomId: room.id, messageSeq: 1, authorId: voice.userId, sourceId: source,
+      upstream: source, downstream: [one, two], receiving: false, attachment }];
+    state.watchBytes = [{ roomId: room.id, activityId: crypto.randomUUID(),
+      source: { sessionId: source, resourceId: crypto.randomUUID(), format: "file" },
+      upstream: source, downstream: [one, two], receiving: false }];
+    state.linkedForwarding = {
+      appSessionId: helper, limitSeq: 0, limit: 2,
+      admitted: [["voice", one], ["voice", two], ["file", one], ["file", two]],
+      wake: {},
+    };
+
+    socket.receive({ type: "welcome", ...PRODUCT_VERSION, credential: "credential", sessionId, state });
+    const app = await startFixtureApp(session);
+    await app.onopen?.();
+    app.receive({ id: app.sent.at(-1)!.id, result: { sessionId: helper } });
+    await vi.waitFor(() => expect(session.getSnapshot()).toMatchObject({ appConnected: true, error: null }));
+
+    const outgoing = () => media.mock.lastCall![1].pairs.flatMap(pair => pair.outgoing.map(flow => flow.id));
+    const filePeers = () => files.mock.lastCall![2][0].downstream;
+    const watchPeers = () => bytes.mock.lastCall![1][0].downstream;
+    expect(outgoing()).toEqual([relays[0].id, microphone.id, relays[1].id]);
+    expect(filePeers()).toEqual([one, two]);
+    expect(watchPeers()).toEqual([one, two]);
+
+    // 1. Sibling push: App broadcasts split-endpoint 2 -> 1 retaining only peer `two` while site is offline.
+    socket.close();
+    expect(session.getSnapshot().connection).not.toBe("connected");
+    app.receive({ type: "relay_capacity", sessionId: helper, relayOverride: 1, seq: 1, retained: [["voice", two], ["file", two]] });
+    expect(outgoing()).toEqual([microphone.id, relays[1].id]);
+    expect(filePeers()).toEqual([two]);
+    expect(watchPeers()).toEqual([two]);
+
+    // 2. Off (1 -> 0) via setAppRelayOverride while site signaling is down withdraws remaining third-party flows, keeping own mic.
+    const setting = { sessionId: helper, relayOverride: 1, seq: 1, retained: [["voice", two], ["file", two]] as ["voice" | "file" | "screen", string][] };
+    const off = session.setAppRelayOverride(setting, 0);
+    app.receive({ id: app.sent.at(-1)!.id, result: { sessionId: helper, relayOverride: 0, seq: 2, retained: [] } });
+    await off;
+    expect(outgoing()).toEqual([microphone.id]);
+    expect(filePeers()).toEqual([]);
+    expect(watchPeers()).toEqual([]);
+
+    // 3. Stale increase (0 -> 2) before Domain confirms keeps flows withdrawn even across bridge disconnect!
+    app.receive({ type: "relay_capacity", sessionId: helper, relayOverride: 2, seq: 3, retained: [] });
+    app.close();
+    expect(outgoing()).toEqual([microphone.id]);
+    expect(filePeers()).toEqual([]);
+    expect(watchPeers()).toEqual([]);
+
+    // Even if an older site snapshot (limitSeq 0) replays on reconnect, pending seq 3 prevents stale revival.
+    session.reconnect();
+    const resumed = ChannelSocket.current;
+    await resumed.onopen?.();
+    resumed.receive({ type: "welcome", ...PRODUCT_VERSION, credential: "credential", sessionId, state });
+    expect(outgoing()).toEqual([microphone.id]);
+    expect(filePeers()).toEqual([]);
+    expect(watchPeers()).toEqual([]);
+
+    // Domain confirms seq 3 -> third-party flows reopen cleanly.
+    const confirmed = structuredClone(state);
+    confirmed.linkedForwarding!.limitSeq = 3;
+    resumed.receive({ type: "state", state: confirmed });
+    expect(outgoing()).toEqual([relays[0].id, microphone.id, relays[1].id]);
+    expect(filePeers()).toEqual([one, two]);
+    expect(watchPeers()).toEqual([one, two]);
   } finally { session.close(); }
 });
 
@@ -22930,7 +23033,7 @@ async function sharedScreenReferenceFixture() {
   const pair = (publicationId: string) => ({ id: crypto.randomUUID(), peerId: crypto.randomUUID(), rooms: ["first"],
     incoming: [], outgoing: [{ id: crypto.randomUUID(), publicationId, selected: true, inputFlowId: null }], canReceiveVideoLayers: true });
   const candidate = pair(publicationId), existing = pair(existingId);
-  state.linkedForwarding = { appSessionId: app, limit: null, admitted: [], wake: {}, screen: { granted: [], checking: null } };
+  state.linkedForwarding = { appSessionId: app, limitSeq: 0, limit: null, admitted: [], wake: {}, screen: { granted: [], checking: null } };
   return { session, socket, budget, media, updates, rates, state, page, publicationId, candidate, existing,
     welcome: () => socket.receive({ type: "welcome", ...PRODUCT_VERSION, credential: "credential", sessionId: page, state }),
     publish: () => socket.receive({ type: "state", state }),

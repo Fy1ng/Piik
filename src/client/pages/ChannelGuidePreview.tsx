@@ -81,7 +81,7 @@ export function useChannelGuideSample({ multiRoom = false, multiVoice = false, s
   const [appRelaySeq, setAppRelaySeq] = useState(0);
   const appRelayCapacity = useCallback<ChannelController["appRelayCapacity"]>(async signal => {
     signal?.throwIfAborted();
-    return { sessionId: appSessionId, relayOverride: appRelayLimit, seq: appRelaySeq, retained: null };
+    return { sessionId: appSessionId, relayOverride: appRelayLimit, seq: appRelaySeq, minValidSeq: 0, retained: null };
   }, [appRelayLimit, appRelaySeq]);
   const [profile, setProfile] = useState<{ name: string; avatar: string | null }>({ name: unnamedGuest ? "" : "Ada", avatar: null });
   const settings = settingsByRoom.friday ?? {};
@@ -253,13 +253,13 @@ export function useChannelGuideSample({ multiRoom = false, multiVoice = false, s
     updateRoom: async (roomId: string, next: Partial<RoomSettings>) => { setSettingsByRoom(previous => ({ ...previous, [roomId]: { ...previous[roomId], ...next } })); received(); },
     deleteRoom: async () => { received(); return { dataRemoved: false }; },
     forwardingLimit, setForwardingLimit, appRelayCapacity,
-    appForwarding: { sessionId: appSessionId, relayOverride: appRelayLimit, seq: appRelaySeq, retained: appRelayLimit === 0 ? [] : null },
+    appForwarding: { sessionId: appSessionId, relayOverride: appRelayLimit, seq: appRelaySeq, minValidSeq: 0, retained: appRelayLimit === 0 ? [] : null },
     screenBufferTargetMs, screenBufferStatus: null, setScreenBufferTarget,
     setAppRelayOverride: async (previous, capacity) => {
       const seq = Math.max(previous.seq, appRelaySeq) + 1;
       setAppRelayLimit(capacity);
       setAppRelaySeq(seq);
-      return { ...previous, relayOverride: capacity, seq, retained: capacity === 0 ? [] : null };
+      return { ...previous, relayOverride: capacity, seq, minValidSeq: capacity === 0 ? seq : previous.minValidSeq, retained: capacity === 0 ? [] : null };
     },
     shareTargets: () => [], soundCarrier: () => undefined,
     nativeCaptureRequest: () => undefined, nativeCaptureSelection: () => undefined,

@@ -5022,6 +5022,7 @@ mod lifecycle_tests {
             session_id: endpoint,
             relay_override: Some(2),
             seq: 1,
+            min_valid_seq: 0,
             retained: Some([(endpoint, piik_core::forwarding::ForwardingKind::Voice, peer)].into()),
         };
         let (relay_tx, relay_rx) = watch::channel(Some(initial.clone()));
@@ -5081,6 +5082,7 @@ mod lifecycle_tests {
             session_id: endpoint,
             relay_override: Some(0),
             seq: 2,
+            min_valid_seq: 2,
             retained: Some(BTreeSet::new()),
         };
         relay_tx.send_replace(Some(updated.clone()));

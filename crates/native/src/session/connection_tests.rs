@@ -206,6 +206,8 @@ fn connection_session(url: String) -> Session {
         local_slots: None,
         forwarding_limit: None,
         forwarding_seq: 0,
+        last_decrease_seq: 0,
+        min_valid_seq: 0,
         service_admission: None,
         config: Config {
             url,

@@ -30,6 +30,7 @@ pub struct LocalAppForwarding {
     pub app_session_id: Uuid,
     pub limit: Option<u32>,
     pub seq: u64,
+    pub min_valid_seq: u64,
     #[serde(default)]
     pub retained: Option<BTreeSet<SenderSlot>>,
 }
@@ -476,23 +477,30 @@ impl ForwardingBudget {
             }
             if local_pending {
                 let local = matching_local.unwrap();
-                if same_app {
-                    requested.retain(|slot| self.admitted.contains(slot));
-                }
-                if let Some(retained) = &local.retained {
-                    if let Some(sender) = self_session {
-                        requested.retain(|&(kind, peer)| {
-                            retained.contains(&(sender, kind, recipient(peer)))
-                        });
-                    } else {
-                        requested.clear();
-                    }
-                } else if same_app {
-                    if local.limit.is_some() {
-                        requested.clear();
-                    }
+                if decision.limit_seq < local.min_valid_seq {
+                    // This endpoint missed a withdrawal that invalidated older
+                    // physical assignments; retire contributing sends until its
+                    // own fresh Domain grant arrives.
+                    requested.clear();
                 } else {
-                    requested = admit_recipient_slots(limit, &self.admitted, requested, &selected, owners);
+                    if same_app {
+                        requested.retain(|slot| self.admitted.contains(slot));
+                    }
+                    if let Some(retained) = &local.retained {
+                        if let Some(sender) = self_session {
+                            requested.retain(|&(kind, peer)| {
+                                retained.contains(&(sender, kind, recipient(peer)))
+                            });
+                        } else {
+                            requested.clear();
+                        }
+                    } else if same_app {
+                        if local.limit.is_some() {
+                            requested.clear();
+                        }
+                    } else {
+                        requested = admit_recipient_slots(limit, &self.admitted, requested, &selected, owners);
+                    }
                 }
             }
             self.admitted = requested;
@@ -1105,10 +1113,10 @@ mod tests {
         });
         raw.recipient_owners = [(page, peer)].into();
         let mut budget = ForwardingBudget::default();
-        let initial = LocalAppForwarding { app_session_id: app, limit: Some(2), seq: 0, retained: None };
+        let initial = LocalAppForwarding { app_session_id: app, limit: Some(2), seq: 0, min_valid_seq: 0, retained: None };
         budget.apply_linked(app, Some(2), Some(&initial), &mut raw.clone());
         let drop_to_one = LocalAppForwarding {
-            app_session_id: app, limit: Some(1), seq: 1,
+            app_session_id: app, limit: Some(1), seq: 1, min_valid_seq: 0,
             retained: shrink_retained(Some(1), None, raw.linked_forwarding.as_ref()),
         };
         let mut smaller = raw.clone();
@@ -1132,7 +1140,7 @@ mod tests {
         assert_eq!(confirmed.pairs[0].outgoing, [own, relay]);
         assert_eq!(confirmed.pairs[1].outgoing, [page_relay]);
         let off = LocalAppForwarding {
-            app_session_id: app, limit: Some(0), seq: 2,
+            app_session_id: app, limit: Some(0), seq: 2, min_valid_seq: 2,
             retained: shrink_retained(Some(0), None, raw.linked_forwarding.as_ref()),
         };
         let mut withdrawn = raw.clone();
@@ -1148,7 +1156,7 @@ mod tests {
         shared.group_admitted.clear();
         shared.group_selected.clear();
         let raise = LocalAppForwarding {
-            app_session_id: app, limit: Some(1), seq: 3,
+            app_session_id: app, limit: Some(1), seq: 3, min_valid_seq: 2,
             retained: shrink_retained(Some(1), None, raw.linked_forwarding.as_ref()),
         };
         let mut raised = raw.clone();
@@ -1201,7 +1209,7 @@ mod tests {
             assert!(budget.apply_linked(app, Some(2), None, &mut raw.clone()).is_empty());
             // Save Off (seq 1) while raw Domain snapshot still says limit 2 (seq 0).
             let off_retained = shrink_retained(Some(0), None, raw.linked_forwarding.as_ref());
-            let off = LocalAppForwarding { app_session_id: app, limit: Some(0), seq: 1, retained: off_retained.clone() };
+            let off = LocalAppForwarding { app_session_id: app, limit: Some(0), seq: 1, min_valid_seq: 1, retained: off_retained.clone() };
             let mut at_off = raw.clone();
             let refused = budget.apply_linked(app, Some(0), Some(&off), &mut at_off);
             assert_eq!(at_off.pairs[0].outgoing, [own]);
@@ -1213,7 +1221,7 @@ mod tests {
             // and NO premature ForwardingAvailable wake may fire.
             let raised_retained = shrink_retained(target, off_retained.as_ref(), raw.linked_forwarding.as_ref());
             assert_eq!(raised_retained, Some(BTreeSet::new()));
-            let raised = LocalAppForwarding { app_session_id: app, limit: target, seq: 2, retained: raised_retained };
+            let raised = LocalAppForwarding { app_session_id: app, limit: target, seq: 2, min_valid_seq: 1, retained: raised_retained };
             let mut stale = raw.clone();
             let stale_cmds = budget.apply_linked(app, target, Some(&raised), &mut stale);
             assert_eq!(stale.pairs[0].outgoing, [own], "stale snapshot revived flow for target {target:?}");
@@ -1235,7 +1243,7 @@ mod tests {
             // Lagged sibling that only sees App-confirmed raised state against its old site
             // snapshot (limit_seq 0) STILL cannot reopen stale flows!
             let confirmed_app_view = LocalAppForwarding {
-                app_session_id: app, limit: target, seq: 2,
+                app_session_id: app, limit: target, seq: 2, min_valid_seq: 1,
                 retained: Some([(app, ForwardingKind::Voice, p1)].into()),
             };
             let mut lagged_sibling = raw.clone();
@@ -1300,6 +1308,7 @@ mod tests {
                 app_session_id: app,
                 limit: target,
                 seq: 2,
+                min_valid_seq: 1,
                 retained: Some([(app, ForwardingKind::Voice, p1), (app, ForwardingKind::Voice, p2)].into()),
             };
             let mut stale = page_raw.clone();
@@ -1308,19 +1317,71 @@ mod tests {
             assert!(stale.pairs[1].outgoing.is_empty(), "slow page P kept withdrawn send to p2 after handoff to App for {target:?}");
         }
 
-        // Control: when seq 2 restores those exact sends to P itself, P retains them.
-        let mut restored_page = ForwardingBudget::default();
-        assert!(restored_page.apply_linked(page, None, None, &mut page_raw.clone()).is_empty());
-        let restored_to_p = LocalAppForwarding {
-            app_session_id: app,
-            limit: Some(2),
-            seq: 2,
-            retained: Some([(page, ForwardingKind::Voice, p1), (page, ForwardingKind::Voice, p2)].into()),
+        // Partial same-recipient handoff: page P forwards two distinct voice publications X and Y
+        // to the SAME receiver p1 (one logical voice slot), misses Off (seq 1) via coalesced update,
+        // and receives seq 2 (limit 1, min_valid_seq 1) keeping X on P and moving Y to App.
+        // Because (page, Voice, p1) is still present for X, P MUST still retire stale pre-Off sends
+        // (both X and Y) while keeping own-source and approved internal carriage exempt until P
+        // receives its own fresh seq 2 Domain projection.
+        let pub_y = PublicationInfo {
+            id: id(12), session_id: p2, user_id: p2, room_id: "r".into(), kind: Kind::Voice,
+            screen: None, paused: false, audience: vec![], video_settings: None,
         };
-        let mut kept = page_raw.clone();
-        restored_page.apply_linked_retained(page, None, Some(&restored_to_p), &mut kept);
-        assert_eq!(kept.pairs[0].outgoing, [own, r1]);
-        assert_eq!(kept.pairs[1].outgoing, [r2]);
+        let flow_y = FlowBinding { id: id(23), publication_id: id(12), input_flow_id: Some(id(31)), presentation: false, selected: true };
+        let internal = FlowBinding { id: id(24), publication_id: id(11), input_flow_id: Some(id(30)), presentation: false, selected: true };
+        let mut two_pub_raw = page_raw.clone();
+        two_pub_raw.publications.push(pub_y);
+        two_pub_raw.linked_outputs.local_media.insert(internal.id);
+        two_pub_raw.pairs[0].outgoing = vec![own, internal, r1, flow_y];
+
+        let mut slow_partial = ForwardingBudget::default();
+        assert!(slow_partial.apply_linked(page, None, None, &mut two_pub_raw.clone()).is_empty());
+
+        // Ordinary positive reduction 2 -> 1 (seq 1, min_valid_seq 0) preserves both publications for
+        // surviving recipient p1 and withdraws only p2.
+        let ordinary_shrink = LocalAppForwarding {
+            app_session_id: app,
+            limit: Some(1),
+            seq: 1,
+            min_valid_seq: 0,
+            retained: Some([(page, ForwardingKind::Voice, p1)].into()),
+        };
+        let mut ordinary = two_pub_raw.clone();
+        slow_partial.apply_linked_retained(page, None, Some(&ordinary_shrink), &mut ordinary);
+        assert_eq!(ordinary.pairs[0].outgoing, [own, internal, r1, flow_y]);
+        assert!(ordinary.pairs[1].outgoing.is_empty());
+
+        // Now test a fresh slow page that missed Off (seq 1) and receives coalesced seq 2
+        // where Domain keeps X on P and moves Y to App: both stale third-party sends retire,
+        // while own-source and internal carriage stay intact.
+        let mut missed_off = ForwardingBudget::default();
+        assert!(missed_off.apply_linked(page, None, None, &mut two_pub_raw.clone()).is_empty());
+        let partial_handoff = LocalAppForwarding {
+            app_session_id: app,
+            limit: Some(1),
+            seq: 2,
+            min_valid_seq: 1,
+            retained: Some([(page, ForwardingKind::Voice, p1), (app, ForwardingKind::Voice, p1)].into()),
+        };
+        let mut after_missed = two_pub_raw.clone();
+        missed_off.apply_linked_retained(page, None, Some(&partial_handoff), &mut after_missed);
+        assert_eq!(
+            after_missed.pairs[0].outgoing,
+            [own, internal],
+            "slow page P must retire stale pre-Off publication Y even when (P, voice, p1) remains for X"
+        );
+        assert!(after_missed.pairs[1].outgoing.is_empty());
+
+        // Once P receives its own fresh Domain snapshot at seq 2 (only X on P), P cleanly resumes X only.
+        let mut fresh_seq2 = two_pub_raw.clone();
+        fresh_seq2.pairs[0].outgoing = vec![own, internal, r1];
+        fresh_seq2.pairs[1].outgoing.clear();
+        let lf = fresh_seq2.linked_forwarding.as_mut().unwrap();
+        lf.limit = Some(1);
+        lf.limit_seq = 2;
+        lf.admitted = [(ForwardingKind::Voice, p1)].into();
+        missed_off.apply_linked(page, None, Some(&partial_handoff), &mut fresh_seq2);
+        assert_eq!(fresh_seq2.pairs[0].outgoing, [own, internal, r1]);
     }
 
     #[test]
@@ -1360,7 +1421,7 @@ mod tests {
         // App has no matching LinkedForwarding yet when saving limit 1.
         let retained = shrink_retained(Some(1), None, None);
         assert_eq!(retained, Some(BTreeSet::new()));
-        let local = LocalAppForwarding { app_session_id: app, limit: Some(1), seq: 1, retained };
+        let local = LocalAppForwarding { app_session_id: app, limit: Some(1), seq: 1, min_valid_seq: 0, retained };
         let mut bounded = page_raw.clone();
         page_budget.apply_linked(page, None, Some(&local), &mut bounded);
         assert_eq!(bounded.pairs[0].outgoing, [own], "page must not keep both third-party flows when App lacks group inventory");
@@ -1426,7 +1487,7 @@ mod tests {
         // - own_flow (source original) and internal_flow (linked.local_media) survive
         // - pending Auto screen check is cleared while withdrawing
         let to_one = LocalAppForwarding {
-            app_session_id: app, limit: Some(1), seq: 1,
+            app_session_id: app, limit: Some(1), seq: 1, min_valid_seq: 0,
             retained: shrink_retained(Some(1), None, raw.linked_forwarding.as_ref()),
         };
         assert_eq!(to_one.retained, Some([(app, ForwardingKind::Screen, r1)].into()));
@@ -1450,7 +1511,7 @@ mod tests {
 
         // Lower further to Off (0): own_flow & internal_flow still survive, contributing copies stop.
         let to_off = LocalAppForwarding {
-            app_session_id: app, limit: Some(0), seq: 2,
+            app_session_id: app, limit: Some(0), seq: 2, min_valid_seq: 2,
             retained: shrink_retained(Some(0), to_one.retained.as_ref(), raw.linked_forwarding.as_ref()),
         };
         let mut off_pending = raw.clone();

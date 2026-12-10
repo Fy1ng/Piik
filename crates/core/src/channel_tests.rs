@@ -744,8 +744,8 @@ fn linked_forwarding_projects_group_state_only_to_app_and_converges_split_withdr
     page_snap.publications.push(pub_info);
     let flow_a = crate::wire::FlowBinding { id: Uuid::new_v4(), publication_id: pub_id, input_flow_id: Some(Uuid::new_v4()), presentation: false, selected: false };
     let flow_b = crate::wire::FlowBinding { id: Uuid::new_v4(), publication_id: pub_id, input_flow_id: Some(Uuid::new_v4()), presentation: false, selected: true };
-    page_snap.pairs.push(crate::wire::PairInfo { id: Uuid::new_v4(), peer_id: peer_a, rooms: vec!["r".into()], incoming: vec![], outgoing: vec![flow_a], udp_preparation: None, can_receive_video_layers: false });
-    app_snap.pairs.push(crate::wire::PairInfo { id: Uuid::new_v4(), peer_id: peer_b, rooms: vec!["r".into()], incoming: vec![], outgoing: vec![flow_b], udp_preparation: None, can_receive_video_layers: false });
+    page_snap.pairs = vec![crate::wire::PairInfo { id: Uuid::new_v4(), peer_id: peer_a, rooms: vec!["r".into()], incoming: vec![], outgoing: vec![flow_a], udp_preparation: None, can_receive_video_layers: false }];
+    app_snap.pairs = vec![crate::wire::PairInfo { id: Uuid::new_v4(), peer_id: peer_b, rooms: vec!["r".into()], incoming: vec![], outgoing: vec![flow_b], udp_preparation: None, can_receive_video_layers: false }];
     page_snap.linked_forwarding.as_mut().unwrap().admitted = [(ForwardingKind::Voice, peer_a)].into();
     let app_lf = app_snap.linked_forwarding.as_mut().unwrap();
     app_lf.admitted = [(ForwardingKind::Voice, peer_b)].into();
@@ -759,7 +759,7 @@ fn linked_forwarding_projects_group_state_only_to_app_and_converges_split_withdr
 
     let retained = shrink_retained(Some(1), None, app_snap.linked_forwarding.as_ref());
     assert_eq!(retained, Some([(app, ForwardingKind::Voice, peer_b)].into()));
-    let local = LocalAppForwarding { app_session_id: app, limit: Some(1), seq: 1, retained };
+    let local = LocalAppForwarding { app_session_id: app, limit: Some(1), seq: 1, min_valid_seq: 0, retained };
     let mut app_after = app_snap.clone();
     let mut page_after = page_snap.clone();
     app_budget.apply_linked_retained(app, Some(1), Some(&local), &mut app_after);

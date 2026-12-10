@@ -255,7 +255,7 @@ async fn changing_native_limit_rechecks_a_file_relay_and_reports_one_refusal() -
     ensure!(Hosting::forwarding_limit(directory.path())? == Some(0));
     let published = relay_rx.borrow().clone().context("missing watch relay_capacity before blocked site write")?;
     ensure!(published.session_id == core.session && published.relay_override == Some(0)
-        && published.seq == 1 && published.retained == Some(BTreeSet::new()));
+        && published.seq == 1 && published.min_valid_seq == 1 && published.retained == Some(BTreeSet::new()));
     let mut retained = raw.clone();
     native.live.as_mut().unwrap().forwarding_budget.apply_linked_retained(core.session, Some(0), Some(&published.local_forwarding()), &mut retained);
     ensure!(retained.files[0].downstream.is_empty() && retained.files[1].downstream == plan.downstream,
@@ -278,7 +278,7 @@ async fn changing_native_limit_rechecks_a_file_relay_and_reports_one_refusal() -
         ensure!(files[0].downstream.is_empty() && files[1].downstream == plan.downstream);
     }
     let raised = relay_rx.borrow().clone().unwrap();
-    ensure!(raised.relay_override == Some(2) && raised.seq == 2 && raised.retained == Some(BTreeSet::new()));
+    ensure!(raised.relay_override == Some(2) && raised.seq == 2 && raised.min_valid_seq == 1 && raised.retained == Some(BTreeSet::new()));
     // Replaying raw (limit_seq 0) after 1 -> 0 -> 2 MUST NOT revive the withdrawn file relay!
     native.state(raw.clone(), &mut writer, BTreeSet::new()).await?;
     let mut after_stale = raw.clone();
@@ -412,6 +412,8 @@ fn session(core: &mut CoreBurst, state: Snapshot) -> Session {
         local_slots: None,
         forwarding_limit: None,
         forwarding_seq: 0,
+        last_decrease_seq: 0,
+        min_valid_seq: 0,
         service_admission: None,
         config: Config {
             url: "ws://owned.invalid".into(),

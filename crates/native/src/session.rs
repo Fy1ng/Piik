@@ -347,6 +347,8 @@ struct Session {
     local_slots: Option<Arc<tokio::sync::Semaphore>>,
     forwarding_limit: Option<u32>,
     forwarding_seq: u64,
+    last_decrease_seq: u64,
+    min_valid_seq: u64,
     snapshot_jobs: Vec<SnapshotJob>,
     room_discovery: Option<tokio::task::JoinHandle<Result<WelcomeFiles>>>,
     config: Config,
@@ -733,6 +735,7 @@ pub struct RelayCapacityState {
     pub session_id: Uuid,
     pub relay_override: Option<u32>,
     pub seq: u64,
+    pub min_valid_seq: u64,
     pub retained: Option<BTreeSet<piik_core::forwarding::SenderSlot>>,
 }
 
@@ -742,6 +745,7 @@ impl RelayCapacityState {
             app_session_id: self.session_id,
             limit: self.relay_override,
             seq: self.seq,
+            min_valid_seq: self.min_valid_seq,
             retained: self.retained.clone(),
         }
     }
@@ -1018,6 +1022,8 @@ pub async fn run_host(
         local_slots: None,
         forwarding_limit: None,
         forwarding_seq: 0,
+        last_decrease_seq: 0,
+        min_valid_seq: 0,
         config,
         service_admission,
         files,
@@ -1530,6 +1536,7 @@ impl Session {
                                         session_id: live.session,
                                         relay_override: self.forwarding_limit,
                                         seq: self.forwarding_seq,
+                                        min_valid_seq: self.min_valid_seq,
                                         retained: live
                                             .local_retained
                                             .clone()
@@ -3584,6 +3591,7 @@ impl Session {
             session_id: live.session,
             relay_override: self.forwarding_limit,
             seq: self.forwarding_seq,
+            min_valid_seq: self.min_valid_seq,
             retained: live
                 .local_retained
                 .clone()
@@ -3610,10 +3618,21 @@ impl Session {
         limit: Option<u32>,
         socket: Option<&mut Writer<'_>>,
     ) -> Result<()> {
-        let changed = self.forwarding_limit != limit;
+        let previous_limit = self.forwarding_limit;
+        let changed = previous_limit != limit;
         if changed {
             self.forwarding_limit = limit;
             self.forwarding_seq = self.forwarding_seq.saturating_add(1);
+            let decreased = limit.is_some_and(|new| previous_limit.is_none_or(|old| new < old));
+            let increased = previous_limit.is_some_and(|old| limit.is_none_or(|new| new > old));
+            if limit == Some(0) {
+                self.last_decrease_seq = self.forwarding_seq;
+                self.min_valid_seq = self.forwarding_seq;
+            } else if decreased {
+                self.last_decrease_seq = self.forwarding_seq;
+            } else if increased && self.last_decrease_seq > 0 {
+                self.min_valid_seq = self.min_valid_seq.max(self.last_decrease_seq);
+            }
         }
         if let Some(live) = &mut self.live {
             let mut current = live.room.snapshot.borrow().clone();
@@ -3633,6 +3652,7 @@ impl Session {
                 session_id: live.session,
                 relay_override: self.forwarding_limit,
                 seq: self.forwarding_seq,
+                min_valid_seq: self.min_valid_seq,
                 retained: live
                     .local_retained
                     .clone()
@@ -3731,6 +3751,14 @@ impl Session {
                 .filter(|d| d.app_session_id == live.session)
             {
                 if decision.limit_seq >= self.forwarding_seq {
+                    if decision.limit_seq > 0
+                        && live
+                            .local_retained
+                            .as_ref()
+                            .is_some_and(|local| !decision.group_admitted.is_subset(local))
+                    {
+                        self.min_valid_seq = self.min_valid_seq.max(decision.limit_seq);
+                    }
                     live.local_retained = None;
                     live.confirmed_retained = Some(decision.group_admitted.clone());
                 } else if live.local_retained.is_none() {
@@ -3748,6 +3776,7 @@ impl Session {
                 session_id: live.session,
                 relay_override: self.forwarding_limit,
                 seq: self.forwarding_seq,
+                min_valid_seq: self.min_valid_seq,
                 retained: live
                     .local_retained
                     .clone()

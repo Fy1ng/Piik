@@ -72,6 +72,7 @@ const nativeRelayCapacitySchema = z.object({
   sessionId: z.uuid(),
   relayOverride: z.uint32().nullable(),
   seq: z.number().int().nonnegative(),
+  minValidSeq: z.number().int().nonnegative(),
   retained: z.array(forwardingSenderSlotSchema).nullable(),
 });
 export type NativeRelayCapacity = z.infer<typeof nativeRelayCapacitySchema>;

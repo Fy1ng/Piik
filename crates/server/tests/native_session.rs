@@ -2777,6 +2777,7 @@ async fn app_relay_capacity_confirms_the_native_endpoint_without_changing_the_br
     assert_eq!(initial_capacity["type"], "relay_capacity");
     assert_eq!(initial_capacity["sessionId"], native.to_string());
     assert!(initial_capacity["relayOverride"].is_null());
+    assert_eq!(initial_capacity["minValidSeq"], 0);
     let read = json!({"id":"read","type":"relay_capacity","action":"read"});
     page.send(Message::Text(read.to_string().into()))
         .await
@@ -2785,10 +2786,11 @@ async fn app_relay_capacity_confirms_the_native_endpoint_without_changing_the_br
     assert_eq!(current["result"]["sessionId"], native.to_string());
     assert!(current["result"].get("roomId").is_none());
     assert!(current["result"]["relayOverride"].is_null());
-    for capacity in [0, 3] {
+    for (capacity, expected_min_valid_seq) in [(0, 1), (3, 1)] {
         page.send(Message::Text(json!({"id":"set","type":"relay_capacity","action":"set","sessionId":native,"capacity":capacity}).to_string().into())).await.unwrap();
         let accepted = reply_id(&mut domain, &mut page, "set").await;
         assert_eq!(accepted["result"]["relayOverride"], capacity, "{accepted}");
+        assert_eq!(accepted["result"]["minValidSeq"], expected_min_valid_seq, "{accepted}");
     }
     page.send(Message::Text(json!({"id":"stale","type":"relay_capacity","action":"set","sessionId":browser_session,"capacity":7}).to_string().into())).await.unwrap();
     assert_eq!(reply_id(&mut domain, &mut page, "stale").await["error"], "app_context_changed");
@@ -2803,6 +2805,7 @@ async fn app_relay_capacity_confirms_the_native_endpoint_without_changing_the_br
     assert_eq!(reconnected_capacity["type"], "relay_capacity");
     assert_eq!(reconnected_capacity["sessionId"], native.to_string());
     assert_eq!(reconnected_capacity["relayOverride"], 3);
+    assert_eq!(reconnected_capacity["minValidSeq"], 1);
     page.send(Message::Text(read.to_string().into()))
         .await
         .unwrap();

@@ -1020,6 +1020,7 @@ export class ChannelSession {
     const current = this.view.appForwarding;
     if (current && current.sessionId === next.sessionId && next.seq < current.seq) return;
     if (current && current.sessionId === next.sessionId && current.seq === next.seq
+      && current.minValidSeq === next.minValidSeq
       && current.relayOverride === next.relayOverride
       && JSON.stringify(current.retained) === JSON.stringify(next.retained)) return;
     this.patch({ appForwarding: next });
@@ -1044,6 +1045,7 @@ export class ChannelSession {
         appSessionId: appForwarding.sessionId,
         limit: appForwarding.relayOverride,
         seq: appForwarding.seq,
+        minValidSeq: appForwarding.minValidSeq,
         retained: appForwarding.retained,
       }) : undefined;
     const limit = this.view.forwardingLimit;

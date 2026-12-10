@@ -1,0 +1,535 @@
+name: Fy1 Upstream Sync & Release
+
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force_release:
+        description: Force build & publish a new patch revision even if upstream tag is unchanged
+        required: false
+        default: false
+        type: boolean
+      target_upstream_tag:
+        description: Optional upstream official release tag (e.g. v2.9.0; defaults to latest release)
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: fy1-sync-release
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      should_build: ${{ steps.plan.outputs.should_build }}
+      upstream_repo: ${{ steps.plan.outputs.upstream_repo }}
+      upstream_tag: ${{ steps.plan.outputs.upstream_tag }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      build_sha: ${{ steps.finalize.outputs.build_sha }}
+      base_commit: ${{ steps.finalize.outputs.base_commit }}
+    steps:
+      - name: Check out custom branch
+        uses: actions/checkout@v6
+        with:
+          ref: custom
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Check latest upstream release and plan build
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_FORCE: ${{ inputs.force_release }}
+          INPUT_TARGET_TAG: ${{ inputs.target_upstream_tag }}
+        run: |
+          set -euo pipefail
+
+          UPSTREAM_REPO=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(".github/fy1-upstream.json","utf8")).upstreamRepo)')
+          BASE_TAG=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(".github/fy1-upstream.json","utf8")).baseTag)')
+          BASE_COMMIT=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(".github/fy1-upstream.json","utf8")).baseCommit)')
+          SUFFIX=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(".github/fy1-upstream.json","utf8")).releaseSuffix)')
+
+          if [ -n "$INPUT_TARGET_TAG" ]; then
+            RELEASE_JSON=$(gh api "repos/${UPSTREAM_REPO}/releases/tags/${INPUT_TARGET_TAG}")
+          else
+            RELEASE_JSON=$(gh api "repos/${UPSTREAM_REPO}/releases/latest")
+          fi
+
+          UPSTREAM_TAG=$(printf '%s' "$RELEASE_JSON" | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.tag_name || "");')
+          HAS_WIN_ZIP=$(printf '%s' "$RELEASE_JSON" | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); console.log((d.assets || []).some(a => a.name === "piik-app-windows-amd64.zip") ? "true" : "false");')
+
+          if ! [[ "$UPSTREAM_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Upstream tag '$UPSTREAM_TAG' is not a stable vMAJOR.MINOR.PATCH release; skipping."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$HAS_WIN_ZIP" != "true" ]; then
+            echo "Upstream release ${UPSTREAM_TAG} does not have piik-app-windows-amd64.zip yet; will retry next cycle."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          PUBLISHED_TAGS=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 100 --json tagName --jq '.[].tagName' || true)
+          ALL_RELEASE_TAGS=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' || true)
+          REMOTE_GIT_TAGS=$(git ls-remote --tags origin "refs/tags/${UPSTREAM_TAG}-${SUFFIX}.*" | awk -F'refs/tags/' '{print $2}' | sed 's/\^{}$//' || true)
+
+          PUBLISHED_COUNT=0
+          while IFS= read -r tag; do
+            if [[ "$tag" =~ ^${UPSTREAM_TAG}-${SUFFIX}\.([0-9]+)$ ]]; then
+              PUBLISHED_COUNT=$((PUBLISHED_COUNT + 1))
+            fi
+          done <<< "$PUBLISHED_TAGS"
+
+          MAX_REV=0
+          while IFS= read -r tag; do
+            if [[ "$tag" =~ ^${UPSTREAM_TAG}-${SUFFIX}\.([0-9]+)$ ]]; then
+              rev="${BASH_REMATCH[1]}"
+              if [ "$rev" -gt "$MAX_REV" ]; then
+                MAX_REV="$rev"
+              fi
+            fi
+          done < <(printf '%s\n%s\n' "$ALL_RELEASE_TAGS" "$REMOTE_GIT_TAGS")
+
+          SHOULD_BUILD="false"
+          NEEDS_REBASE="false"
+          RELEASE_TAG=""
+
+          if [ "$UPSTREAM_TAG" = "$BASE_TAG" ]; then
+            if [ "$PUBLISHED_COUNT" -eq 0 ] || [ "$INPUT_FORCE" = "true" ]; then
+              SHOULD_BUILD="true"
+              NEEDS_REBASE="false"
+              RELEASE_TAG="${UPSTREAM_TAG}-${SUFFIX}.$((MAX_REV + 1))"
+            fi
+          else
+            if [ "$PUBLISHED_COUNT" -eq 0 ] || [ "$INPUT_FORCE" = "true" ]; then
+              SHOULD_BUILD="true"
+              NEEDS_REBASE="true"
+              RELEASE_TAG="${UPSTREAM_TAG}-${SUFFIX}.$((MAX_REV + 1))"
+            fi
+          fi
+
+          PRE_REBASE_SHA=$(git rev-parse HEAD)
+          {
+            echo "should_build=${SHOULD_BUILD}"
+            echo "needs_rebase=${NEEDS_REBASE}"
+            echo "upstream_repo=${UPSTREAM_REPO}"
+            echo "upstream_tag=${UPSTREAM_TAG}"
+            echo "base_tag=${BASE_TAG}"
+            echo "base_commit=${BASE_COMMIT}"
+            echo "pre_rebase_sha=${PRE_REBASE_SHA}"
+            echo "release_tag=${RELEASE_TAG}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Plan: base=${BASE_TAG} upstream=${UPSTREAM_TAG} published=${PUBLISHED_COUNT} max_rev=${MAX_REV} should_build=${SHOULD_BUILD} needs_rebase=${NEEDS_REBASE} release_tag=${RELEASE_TAG}"
+
+      - name: Rebase custom patches onto new upstream release
+        id: rebase
+        if: steps.plan.outputs.should_build == 'true' && steps.plan.outputs.needs_rebase == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_REPO: ${{ steps.plan.outputs.upstream_repo }}
+          UPSTREAM_TAG: ${{ steps.plan.outputs.upstream_tag }}
+          BASE_TAG: ${{ steps.plan.outputs.base_tag }}
+          BASE_COMMIT: ${{ steps.plan.outputs.base_commit }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          upsert_issue() {
+            local title="$1"
+            local body="$2"
+            local existing
+            existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "[Auto-Sync] in:title" --json number,title | jq -r --arg title "$title" '.[] | select(.title == $title) | .number' | head -n 1 || true)
+            if [ -n "$existing" ]; then
+              gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+            else
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+            fi
+          }
+
+          git config user.name "Fy1ng Auto-Sync Bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream "refs/tags/${UPSTREAM_TAG}:refs/tags/upstream-${UPSTREAM_TAG}"
+          NEW_BASE_COMMIT=$(git rev-parse "refs/tags/upstream-${UPSTREAM_TAG}^{commit}")
+
+          if ! git merge-base --is-ancestor "$BASE_COMMIT" HEAD; then
+            upsert_issue "[Auto-Sync] 上游 ${UPSTREAM_TAG} 基线校验失败" "当前 \`custom\` 分支不包含记录的基线提交 \`${BASE_COMMIT}\`，已中止自动变基。请人工检查分支历史。\n\n运行日志：${RUN_URL}"
+            exit 1
+          fi
+
+          if ! git rebase --onto "$NEW_BASE_COMMIT" "$BASE_COMMIT"; then
+            CONFLICTS=$(git diff --name-only --diff-filter=U || true)
+            git rebase --abort || true
+            BODY=$(printf '检测到官方新版本 **%s**，但自动重放定制补丁时发生冲突，已安全中止发布。\n\n### 冲突文件\n```\n%s\n```\n\n### 本地处理参考\n```bash\ngit fetch upstream tag %s\ngit rebase --onto %s %s custom\n# 解决冲突后更新 .github/fy1-upstream.json 并推送 custom 分支\n```\n\n运行日志：%s\n' "$UPSTREAM_TAG" "${CONFLICTS:-unknown}" "$UPSTREAM_TAG" "$UPSTREAM_TAG" "$BASE_COMMIT" "$RUN_URL")
+            upsert_issue "[Auto-Sync] 上游 ${UPSTREAM_TAG} 合并冲突" "$BODY"
+            exit 1
+          fi
+
+          NEW_BASE_COMMIT="$NEW_BASE_COMMIT" UPSTREAM_TAG="$UPSTREAM_TAG" node -e '
+            const fs = require("fs");
+            const cfg = JSON.parse(fs.readFileSync(".github/fy1-upstream.json", "utf8"));
+            cfg.baseTag = process.env.UPSTREAM_TAG;
+            cfg.baseCommit = process.env.NEW_BASE_COMMIT;
+            fs.writeFileSync(".github/fy1-upstream.json", JSON.stringify(cfg, null, 2) + "\n");
+          '
+
+          git add .github/fy1-upstream.json
+          if [ "$(git rev-parse HEAD)" != "$NEW_BASE_COMMIT" ] && git diff-tree --no-commit-id --name-only -r HEAD | grep -qx '\.github/fy1-upstream\.json'; then
+            git commit --amend --no-edit
+          else
+            git commit -m "ci(fy1): sync upstream base to ${UPSTREAM_TAG}"
+          fi
+
+          if ! git merge-base --is-ancestor "$NEW_BASE_COMMIT" HEAD; then
+            echo "Post-rebase ancestor invariant failed for ${NEW_BASE_COMMIT}" >&2
+            exit 1
+          fi
+
+          echo "new_base_commit=${NEW_BASE_COMMIT}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js
+        if: steps.plan.outputs.should_build == 'true'
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+          cache: npm
+
+      - name: Set up Go
+        if: steps.plan.outputs.should_build == 'true'
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Install Node dependencies
+        if: steps.plan.outputs.should_build == 'true'
+        run: npm ci
+
+      - name: Run full frontend & Go validation tests
+        if: steps.plan.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ steps.plan.outputs.upstream_tag }}
+          RELEASE_TAG: ${{ steps.plan.outputs.release_tag }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          run_checks() {
+            npm run typecheck \
+              && npm test \
+              && npm run build:web \
+              && go test ./internal/app/... ./internal/media/forwarding/... ./internal/server/... ./cmd/... ./mobile/bridge/...
+          }
+          if ! run_checks; then
+            TITLE="[Auto-Sync] ${RELEASE_TAG} 自动化测试未通过"
+            BODY=$(printf '基于官方 **%s** 构建 **%s** 前运行自动化测试失败，已中止推送与发布。\n\n请查看详细失败日志：%s\n' "$UPSTREAM_TAG" "$RELEASE_TAG" "$RUN_URL")
+            EXISTING=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "[Auto-Sync] in:title" --json number,title | jq -r --arg title "$TITLE" '.[] | select(.title == $title) | .number' | head -n 1 || true)
+            if [ -n "$EXISTING" ]; then
+              gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" --body "$BODY"
+            else
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body "$BODY"
+            fi
+            exit 1
+          fi
+
+      - name: Push rebased custom branch and finalize outputs
+        id: finalize
+        if: steps.plan.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS_REBASE: ${{ steps.plan.outputs.needs_rebase }}
+          UPSTREAM_TAG: ${{ steps.plan.outputs.upstream_tag }}
+          BASE_COMMIT: ${{ steps.plan.outputs.base_commit }}
+          PRE_REBASE_SHA: ${{ steps.plan.outputs.pre_rebase_sha }}
+          NEW_BASE_COMMIT: ${{ steps.rebase.outputs.new_base_commit }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ "$NEEDS_REBASE" = "true" ]; then
+            PUSH_ERR=$(mktemp)
+            if ! git push --force-with-lease="refs/heads/custom:${PRE_REBASE_SHA}" origin HEAD:custom 2>"$PUSH_ERR"; then
+              cat "$PUSH_ERR" >&2
+              if grep -qi "without \`workflows\` permission\|without 'workflows' permission\|create or update workflow" "$PUSH_ERR"; then
+                TITLE="[Auto-Sync] 上游 ${UPSTREAM_TAG} 修改了流水线文件，需配置 SYNC_TOKEN 或本地推送"
+                BODY=$(printf '官方 **%s** 修改了 `.github/workflows/` 下的文件，已成功通过自动变基与全部测试，但 GitHub 默认令牌按安全策略禁止推送包含流水线改动的提交。\n\n### 解决方式（任选其一）\n1. **永久自动**：在仓库 Settings → Secrets and variables → Actions 中新增名为 `SYNC_TOKEN` 的 Personal Access Token（需具备本仓库 `Contents: Read and write` 与 `Workflows: Read and write` 权限），然后重新手动触发本工作流。\n2. **临时本地推送**：在本地同步并推送 `custom` 分支后，手动触发本工作流即可直接发版。\n\n运行日志：%s\n' "$UPSTREAM_TAG" "$RUN_URL")
+              else
+                TITLE="[Auto-Sync] 上游 ${UPSTREAM_TAG} 推送 custom 分支失败"
+                BODY=$(printf '变基与测试均已通过，但推送 `custom` 分支失败：\n\n```\n%s\n```\n\n运行日志：%s\n' "$(cat "$PUSH_ERR")" "$RUN_URL")
+              fi
+              EXISTING=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "[Auto-Sync] in:title" --json number,title | jq -r --arg title "$TITLE" '.[] | select(.title == $title) | .number' | head -n 1 || true)
+              if [ -n "$EXISTING" ]; then
+                gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" --body "$BODY"
+              else
+                gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body "$BODY"
+              fi
+              exit 1
+            fi
+            echo "base_commit=${NEW_BASE_COMMIT}" >> "$GITHUB_OUTPUT"
+          else
+            echo "base_commit=${BASE_COMMIT}" >> "$GITHUB_OUTPUT"
+          fi
+          echo "build_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build-server-and-windows:
+    needs: sync
+    if: needs.sync.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Check out tested revision
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.sync.outputs.build_sha }}
+          fetch-depth: 1
+          fetch-tags: false
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+          cache: npm
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Install dependencies and archive tools
+        run: |
+          npm ci
+          command -v zip >/dev/null && command -v unzip >/dev/null || (sudo apt-get update && sudo apt-get install -y zip unzip)
+
+      - name: Build Linux amd64 & arm64 server packages
+        env:
+          RELEASE_TAG: ${{ needs.sync.outputs.release_tag }}
+          BUILD_SHA: ${{ needs.sync.outputs.build_sha }}
+        run: >-
+          node scripts/fy1-build-linux-server.mjs
+          --version "$RELEASE_TAG"
+          --revision "$BUILD_SHA"
+          --out "$RUNNER_TEMP/dist"
+
+      - name: Download official Windows App bundle and swap patched executable
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_REPO: ${{ needs.sync.outputs.upstream_repo }}
+          UPSTREAM_TAG: ${{ needs.sync.outputs.upstream_tag }}
+          RELEASE_TAG: ${{ needs.sync.outputs.release_tag }}
+          BUILD_SHA: ${{ needs.sync.outputs.build_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/official"
+          gh release download "$UPSTREAM_TAG" \
+            --repo "$UPSTREAM_REPO" \
+            --pattern "piik-app-windows-amd64.zip" \
+            --dir "$RUNNER_TEMP/official"
+          node scripts/fy1-build-windows-app.mjs \
+            --version "$RELEASE_TAG" \
+            --revision "$BUILD_SHA" \
+            --official-zip "$RUNNER_TEMP/official/piik-app-windows-amd64.zip" \
+            --out "$RUNNER_TEMP/dist" \
+            --skip-web-build
+
+      - name: Upload Linux Server & Windows App artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: fy1-server-windows-${{ needs.sync.outputs.build_sha }}
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  build-android:
+    needs: sync
+    if: needs.sync.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out tested revision
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.sync.outputs.build_sha }}
+          fetch-depth: 1
+          fetch-tags: false
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+          cache: npm
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Set up Android Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.14.8'
+          cache-provider: basic
+
+      - name: Install pinned Android build tools and gomobile
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;35.0.0' 'ndk;30.0.16248370'
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
+          echo "GRADLE_HOME=$(dirname "$(dirname "$(readlink -f "$(command -v gradle)")")")" >> "$GITHUB_ENV"
+          go install golang.org/x/mobile/cmd/gomobile@v0.0.0-20261011034528-197770444867
+          go install golang.org/x/mobile/cmd/gobind@v0.0.0-20261011034528-197770444867
+
+      - name: Prepare Android signing keystore
+        env:
+          PIIK_ANDROID_KEYSTORE_BASE64: ${{ secrets.PIIK_ANDROID_KEYSTORE_BASE64 }}
+          PIIK_ANDROID_STORE_PASSWORD: ${{ secrets.PIIK_ANDROID_STORE_PASSWORD }}
+          PIIK_ANDROID_KEY_ALIAS: ${{ secrets.PIIK_ANDROID_KEY_ALIAS }}
+          PIIK_ANDROID_KEY_PASSWORD: ${{ secrets.PIIK_ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in PIIK_ANDROID_KEYSTORE_BASE64 PIIK_ANDROID_STORE_PASSWORD PIIK_ANDROID_KEY_ALIAS PIIK_ANDROID_KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "Android release publication requires persistent signing secret ${name}" >&2
+              exit 1
+            fi
+          done
+          umask 077
+          printf '%s' "$PIIK_ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/piik-android.keystore"
+
+      - name: Build and verify signed Android APK
+        env:
+          PIIK_BUILD_VERSION: ${{ needs.sync.outputs.upstream_tag }}
+          PIIK_ANDROID_KEYSTORE: ${{ runner.temp }}/piik-android.keystore
+          PIIK_ANDROID_STORE_PASSWORD: ${{ secrets.PIIK_ANDROID_STORE_PASSWORD }}
+          PIIK_ANDROID_KEY_ALIAS: ${{ secrets.PIIK_ANDROID_KEY_ALIAS }}
+          PIIK_ANDROID_KEY_PASSWORD: ${{ secrets.PIIK_ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          git tag -d "$PIIK_BUILD_VERSION" 2>/dev/null || true
+          node scripts/build-android.mjs --release --output "$RUNNER_TEMP/android-release"
+
+      - name: Clean up temporary Android keystore
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/piik-android.keystore"
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: fy1-android-${{ needs.sync.outputs.build_sha }}
+          path: ${{ runner.temp }}/android-release/piik-app-android-universal.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish-release:
+    needs:
+      - sync
+      - build-server-and-windows
+      - build-android
+    if: needs.sync.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out tested revision history for release notes
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.sync.outputs.build_sha }}
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: fy1-*-${{ needs.sync.outputs.build_sha }}
+          path: ${{ runner.temp }}/release-assets
+          merge-multiple: true
+
+      - name: Generate checksums and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_REPO: ${{ needs.sync.outputs.upstream_repo }}
+          UPSTREAM_TAG: ${{ needs.sync.outputs.upstream_tag }}
+          RELEASE_TAG: ${{ needs.sync.outputs.release_tag }}
+          BUILD_SHA: ${{ needs.sync.outputs.build_sha }}
+          BASE_COMMIT: ${{ needs.sync.outputs.base_commit }}
+        run: |
+          set -euo pipefail
+          ASSETS_DIR="$RUNNER_TEMP/release-assets"
+          cd "$ASSETS_DIR"
+
+          REQUIRED=(
+            "piik-${RELEASE_TAG}-linux-amd64-server.tar.gz"
+            "piik-${RELEASE_TAG}-linux-arm64-server.tar.gz"
+            "piik-app-windows-amd64.zip"
+            "piik-app-android-universal.apk"
+          )
+          for file in "${REQUIRED[@]}"; do
+            if [ ! -f "$file" ]; then
+              echo "Missing expected release asset: $file" >&2
+              exit 1
+            fi
+          done
+
+          sha256sum "${REQUIRED[@]}" > SHA256SUMS.txt
+
+          PATCH_LIST=$(git -C "$GITHUB_WORKSPACE" log --no-merges --format='- %s (`%h`)' "${BASE_COMMIT}..${BUILD_SHA}" -- ':!.github/fy1-upstream.json' ':!.github/workflows/fy1-sync-release.yml' ':!scripts/fy1-*.mjs' || true)
+          CHECKSUMS=$(cat SHA256SUMS.txt)
+
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          基于官方 [${UPSTREAM_REPO} ${UPSTREAM_TAG}](https://github.com/${UPSTREAM_REPO}/releases/tag/${UPSTREAM_TAG}) 自动同步构建的定制版本。
+
+          ### 包含的定制改动
+          ${PATCH_LIST:-"- 无额外功能补丁"}
+
+          ### 安装包说明
+          - \`piik-${RELEASE_TAG}-linux-amd64-server.tar.gz\`：Linux x86_64 服务端（内置新版网页界面，含 \`piik-server\`、\`REVISION\`、\`LICENSE\`、\`THIRD-PARTY-NOTICES.txt\`）
+          - \`piik-${RELEASE_TAG}-linux-arm64-server.tar.gz\`：Linux ARM64 服务端
+          - \`piik-app-windows-amd64.zip\`：Windows 桌面端完整压缩包（复用官方同版本 \`piik-capture.exe\` 与 \`cloudflared.exe\`，内置修改版 \`piik-app.exe\`）
+          - \`piik-app-android-universal.apk\`：Android 通用发布包（固定发布签名，支持直接覆盖升级）
+
+          ### SHA-256 校验
+          \`\`\`text
+          ${CHECKSUMS}
+          \`\`\`
+          EOF
+
+          if [ -n "$(git -C "$GITHUB_WORKSPACE" ls-remote --tags origin "refs/tags/${RELEASE_TAG}")" ]; then
+            echo "Release tag ${RELEASE_TAG} already exists on origin; refusing to reuse an occupied tag" >&2
+            exit 1
+          fi
+
+          gh release create "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$BUILD_SHA" \
+            --title "Piik ${RELEASE_TAG} (基于官方 ${UPSTREAM_TAG})" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            "${REQUIRED[@]}" SHA256SUMS.txt
+
+          # Auto-close any open Auto-Sync alert issues for this upstream tag.
+          OPEN_ISSUES=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "[Auto-Sync] in:title" --json number,title | jq -r --arg tag "$UPSTREAM_TAG" '.[] | select(.title | contains($tag)) | .number' || true)
+          for num in $OPEN_ISSUES; do
+            gh issue close "$num" --repo "$GITHUB_REPOSITORY" --comment "已自动构建并发布 ${RELEASE_TAG}：https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}" || true
+          done

@@ -204,7 +204,7 @@ describe("Offline-list directory cleanup", () => {
 
       // Opening confirmation shows truthful retention copy; Cancel does not call hideOfflineMember.
       await act(() => dispatch("click", hideButtons[0]));
-      expect(container.textContent).toContain("Their messages, room access, and saved identity stay intact and reappear if they return.");
+      expect(container.textContent).toContain("Their messages, room access, and saved identity stay intact, and they will reappear in this list if they return.");
       const cancelBtn = Array.from(container.getElementsByTagName("button")).find(b => b.textContent?.includes("Cancel"))!;
       await act(() => dispatch("click", cancelBtn));
       expect(hideOfflineMember).not.toHaveBeenCalled();
@@ -247,6 +247,122 @@ describe("Offline-list directory cleanup", () => {
         await Promise.resolve();
       });
       expect(container.textContent).toContain("This member is online or reconnecting and can't be hidden.");
+    } finally {
+      await act(() => root.unmount());
+    }
+  });
+
+  test("ChannelPeople withholds Hide during recovering or linked Native sessions and invalidates stale IDs on reconnect", async () => {
+    setCopy({ lang: "en" });
+    const { root, container } = mountReactDOM();
+    Object.assign(window, {
+      setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout,
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    });
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    const channelId = crypto.randomUUID(), ownerId = crypto.randomUUID(), onlineId = crypto.randomUUID();
+    const targetId = crypto.randomUUID(), sessionId = crypto.randomUUID();
+    const allProfiles: ChannelUser[] = [
+      { id: ownerId, name: "Owner", avatar: null, version: profileVersion },
+      { id: onlineId, name: "OnlineFriend", avatar: null, version: profileVersion },
+      { id: targetId, name: "RecoveringFriend", avatar: null, version: profileVersion },
+    ];
+    let targetHidden = false;
+    const loadProfiles = vi.fn(async (ids: readonly string[]) => allProfiles.filter(u => ids.includes(u.id)));
+    const makeChannel = ({
+      connection, extraSessions, directoryVersion,
+    }: {
+      connection: ChannelController["connection"];
+      extraSessions: ChannelSnapshot["sessions"];
+      directoryVersion: number;
+    }): ChannelController => {
+      const base = makeSnapshot({
+        channelId, ownerId, onlineId, sessionId,
+        canManage: true, userCount: targetHidden ? 2 : 3, directoryVersion,
+      });
+      base.sessions.push(...extraSessions);
+      return {
+        state: base,
+        self: allProfiles[0],
+        sessionId,
+        connection,
+        pending: new Set<string>(),
+        profiles: new Map(allProfiles.map(user => [user.id, user])),
+        streams: new Map(),
+        voicePlaybackByUser: new Map(),
+        setVoiceVolume: () => {},
+        setVoiceMuted: () => {},
+        loadProfiles,
+        queryProfiles: async () => {
+          const listed = allProfiles.filter(u => !targetHidden || u.id !== targetId);
+          return { profiles: listed, total: listed.length, nextCursor: null };
+        },
+        hideOfflineMember: async () => {},
+      } as unknown as ChannelController;
+    };
+
+    try {
+      // 1. Disconnected recovering session (online: false) stays under Offline but must NOT offer Hide.
+      await act(async () => {
+        root.render(createElement(ChannelPeople, {
+          channel: makeChannel({
+            connection: "connected",
+            extraSessions: [{ id: crypto.randomUUID(), userId: targetId, online: false, ...PRODUCT_VERSION }],
+            directoryVersion: 1,
+          }),
+          roomId: "room-1", active: true, onBack: () => {},
+        }));
+        await Promise.resolve();
+      });
+      expect(container.textContent).toContain("RecoveringFriend");
+      expect(Array.from(container.getElementsByTagName("button")).filter(b => b.getAttribute("aria-label")?.includes("Hide"))).toHaveLength(0);
+
+      // 2. Surviving linked Native session for the same user also withholds Hide even when Browser is gone.
+      const nativeSessionId = crypto.randomUUID();
+      await act(async () => {
+        root.render(createElement(ChannelPeople, {
+          channel: makeChannel({
+            connection: "connected",
+            extraSessions: [{ id: nativeSessionId, userId: targetId, online: false, ...PRODUCT_VERSION }],
+            directoryVersion: 1,
+          }),
+          roomId: "room-1", active: true, onBack: () => {},
+        }));
+        await Promise.resolve();
+      });
+      expect(Array.from(container.getElementsByTagName("button")).filter(b => b.getAttribute("aria-label")?.includes("Hide"))).toHaveLength(0);
+
+      // 3. Once every session for targetId retires, Hide is offered.
+      await act(async () => {
+        root.render(createElement(ChannelPeople, {
+          channel: makeChannel({ connection: "connected", extraSessions: [], directoryVersion: 1 }),
+          roomId: "room-1", active: true, onBack: () => {},
+        }));
+        await Promise.resolve();
+      });
+      expect(Array.from(container.getElementsByTagName("button")).filter(b => b.getAttribute("aria-label")?.includes("Hide"))).toHaveLength(1);
+
+      // 4. Disconnect, hide on another client + restart server reusing directoryVersion=1, then reconnect.
+      loadProfiles.mockClear();
+      await act(async () => {
+        root.render(createElement(ChannelPeople, {
+          channel: makeChannel({ connection: "reconnecting", extraSessions: [], directoryVersion: 1 }),
+          roomId: "room-1", active: true, onBack: () => {},
+        }));
+        await Promise.resolve();
+      });
+      targetHidden = true;
+      await act(async () => {
+        root.render(createElement(ChannelPeople, {
+          channel: makeChannel({ connection: "connected", extraSessions: [], directoryVersion: 1 }),
+          roomId: "room-1", active: true, onBack: () => {},
+        }));
+        await Promise.resolve();
+      });
+      // Reconnect must query the fresh listed directory instead of refreshing stale cached IDs.
+      expect(loadProfiles).not.toHaveBeenCalled();
+      expect(container.textContent).not.toContain("RecoveringFriend");
+      expect(container.textContent).toContain("Users2");
     } finally {
       await act(() => root.unmount());
     }

@@ -487,7 +487,7 @@ export const ja = {
   "channel.people.morePeople": "さらに表示",
   "channel.people.hideOffline": "非表示にする",
   "channel.people.hideOfflineLabel": "{name} をオフライン一覧から非表示にする",
-  "channel.people.hideOfflineConfirm": "{name} をオフライン一覧から非表示にしますか？メッセージ履歴、ルーム権限、保存済みプロフィールは維持され、再参加すると自動的に再表示されます。",
+  "channel.people.hideOfflineConfirm": "{name} をオフライン一覧から非表示にしますか？メッセージ履歴、ルーム権限、保存済みプロフィールは維持され、本人が再参加するとこの一覧に自動で再表示されます。",
   "channel.people.hideOfflineOnline": "このメンバーはオンラインまたは再接続中のため非表示にできません。",
   "channel.people.hideOfflineUnavailable": "このメンバーが見つかりません。",
   "channel.profileEditor.editProfile": "プロフィールを編集",

@@ -9,7 +9,7 @@ import { ChannelInlineConfirm } from "./ChannelInlineConfirm";
 import { ChannelSettingsError } from "./ChannelSettingsDialog";
 import { useSettingsAction } from "../../ui/use-settings-action";
 import { ChannelUser } from "./ChannelUser";
-import { memo, useEffect, useMemo, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
 
 function OfflineMemberHideControl({ name, busy, disabled, onHide }: {
   name: string; busy: boolean; disabled: boolean; onHide(): Promise<void>;
@@ -32,16 +32,22 @@ export const ChannelPeople = memo(function ChannelPeople({ channel, roomId, acti
 }) {
   const { t } = useCopy();
   const { state, self } = channel;
+  const connected = channel.connection === "connected";
+  const [connectionState, setConnectionState] = useState({ connected, epoch: 0 });
+  if (connectionState.connected !== connected) {
+    setConnectionState({ connected, epoch: connected ? connectionState.epoch + 1 : connectionState.epoch });
+  }
   const listedUsers = useMemo(() => state?.users.filter(user => !user.unlisted), [state?.users]);
-  const query = useMemo(() => ({}), [state?.channel.id, self?.id, state?.channel.directoryVersion]);
+  const query = useMemo(() => ({}), [state?.channel.id, self?.id, channel.sessionId, state?.channel.directoryVersion, connectionState.epoch]);
   const directory = useProfileDirectory(channel.queryProfiles, query, active ? listedUsers : undefined);
   const { loading, failed } = directory;
   useEffect(() => {
-    if (!active || channel.connection !== "connected") return;
+    if (!active || !connected) return;
     if (directory.next === undefined) void directory.load();
     else void channel.loadProfiles(directory.ids).catch(() => {});
-  }, [active, query, channel.connection]);
+  }, [active, query, connected]);
   const online = onlineUserIds(state);
+  const sessionUsers = new Set(state?.sessions.map(session => session.userId) ?? []);
   const inRoom = state ? roomPresentUserIds(state, roomId) : new Set<string>();
   const groups: { label: string; users: User[] }[] = [
     { label: t("channel.people.thisRoom"), users: [] },
@@ -63,11 +69,11 @@ export const ChannelPeople = memo(function ChannelPeople({ channel, roomId, acti
   const row = (user: User) => {
     const isOnline = online.has(user.id);
     const displayName = memberName(user.id, user.name, duplicates.has(user.name));
-    const hideAction = canHideOffline && !isOnline && !inRoom.has(user.id)
+    const hideAction = canHideOffline && !sessionUsers.has(user.id) && !inRoom.has(user.id)
       && user.id !== state?.channel.ownerId && user.id !== self?.id
       ? <OfflineMemberHideControl name={displayName}
         busy={channel.pending.has(`hide-offline:${user.id}`)}
-        disabled={channel.connection !== "connected"}
+        disabled={!connected}
         onHide={() => channel.hideOfflineMember(user.id)} />
       : undefined;
     return <ChannelUser key={user.id} id={user.id} name={displayName} avatar={user.avatar ?? undefined}
